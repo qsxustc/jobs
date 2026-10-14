@@ -1,0 +1,55 @@
+name: 问题反馈
+description: 报告应用中的异常行为或构建问题。
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请提供可复现的问题描述。提交截图或日志前，请移除邮箱地址、邮件内容、简历、密码、授权码和 API Key 等个人信息。
+        如涉及安全漏洞，请先阅读 SECURITY.md。
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本或提交
+      description: 填写使用的版本号或 Git commit；从源码构建时请注明。
+      placeholder: 版本号 / commit SHA
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 运行环境
+      description: macOS 版本、芯片架构；构建问题请附 Xcode 和 Swift 版本。
+      placeholder: macOS 15.5，Apple Silicon，Xcode 16.4
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 从打开应用或开始构建起，说明触发问题的具体操作。
+      placeholder: |
+        1. 打开……
+        2. 点击……
+        3. 出现……
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 说明出现的错误或异常，可附已脱敏的截图。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志（可选）
+      description: 仅粘贴与问题相关且已脱敏的日志。
+      render: text

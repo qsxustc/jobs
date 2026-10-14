@@ -1,0 +1,30 @@
+name: 功能建议
+description: 提出能够改善求职记录或使用体验的建议。
+title: "[Feature] "
+body:
+  - type: markdown
+    attributes:
+      value: 请先搜索已有 issue，说明建议解决的实际问题；示例数据请使用虚构内容。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与问题
+      description: 在什么场景下遇到了什么困难？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议的行为
+      description: 描述希望应用如何工作，以及该功能带来的帮助。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 已尝试的替代方案（可选）
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充信息（可选）
+      description: 可附流程示意、已脱敏的截图或相关链接。

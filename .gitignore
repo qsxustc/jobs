@@ -1,0 +1,15 @@
+.DS_Store
+.build/
+.build-app/
+.build-cache/
+dist/
+.ajtest/
+xcuserdata/
+DerivedData/
+.env
+.env.*
+!.env.example
+*.log
+job-data*.json
+mail-inbox*.json
+job-data-backups/
