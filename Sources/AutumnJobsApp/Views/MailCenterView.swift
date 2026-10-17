@@ -49,7 +49,7 @@ struct MailCenterView: View {
         .background(AppTheme.canvas)
         .navigationTitle("邮件中心")
         .sheet(item: $selectedMessage) { message in
-            if message.category.supportsEventImport || message.aiAnalysis?.supportsEventImport == true {
+            if message.supportsEventImport {
                 MailRecognitionView(initialMessage: message) { messageID, applicationID in
                     inbox.markProcessed(messageID, linkedApplicationID: applicationID)
                 }
@@ -234,22 +234,22 @@ struct MailCenterView: View {
             selectedMessage = message
         } label: {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: message.category.icon)
-                    .foregroundStyle(categoryColor(message.category))
+                Image(systemName: message.effectiveCategory.icon)
+                    .foregroundStyle(categoryColor(message.effectiveCategory))
                     .frame(width: 34, height: 34)
-                    .background(categoryColor(message.category).opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
+                    .background(categoryColor(message.effectiveCategory).opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
 
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         Text(message.subject.isEmpty ? "（无主题）" : message.subject)
                             .fontWeight(.semibold)
                             .lineLimit(1)
-                        Text(message.category.rawValue)
+                        Text(message.effectiveCategory.rawValue)
                             .font(.caption2.weight(.semibold))
-                            .foregroundStyle(categoryColor(message.category))
+                            .foregroundStyle(categoryColor(message.effectiveCategory))
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
-                            .background(categoryColor(message.category).opacity(0.1), in: Capsule())
+                            .background(categoryColor(message.effectiveCategory).opacity(0.1), in: Capsule())
                         if message.aiAnalysis != nil {
                             Label("AI", systemImage: "sparkles")
                                 .font(.caption2.weight(.semibold))
@@ -336,16 +336,21 @@ private struct MailInboxMessageDetailView: View {
     @EnvironmentObject private var inbox: MailInboxStore
     @EnvironmentObject private var aiStore: MailAIStore
     @Environment(\.dismiss) private var dismiss
-    let message: MailInboxMessage
+    private let initialMessage: MailInboxMessage
 
     @State private var aiAnalysis: MailAIAnalysis?
+    @State private var aiRequests = MailAIRequestCoordinator<MailInboxMessage>()
     @State private var showingAIConsent = false
     @State private var showingEventReview = false
     @State private var aiError: String?
 
     init(message: MailInboxMessage) {
-        self.message = message
+        self.initialMessage = message
         _aiAnalysis = State(initialValue: message.aiAnalysis)
+    }
+
+    private var message: MailInboxMessage {
+        inbox.messages.first { $0.id == initialMessage.id } ?? initialMessage
     }
 
     private var classification: MailClassification {
@@ -371,7 +376,10 @@ private struct MailInboxMessageDetailView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("关闭") { dismiss() }
+                Button("关闭") {
+                    aiRequests.cancel()
+                    dismiss()
+                }
             }
 
             Label("本机规则：\(classification.summary)", systemImage: message.category.icon)
@@ -420,22 +428,34 @@ private struct MailInboxMessageDetailView: View {
                 }
                 if aiAnalysis != nil {
                     Button("清除 AI 结果", role: .destructive) {
-                        aiAnalysis = nil
+                        aiRequests.cancel()
                         inbox.clearAIAnalysis(for: message.id)
+                        aiAnalysis = message.aiAnalysis
+                        if aiAnalysis != nil { aiError = inbox.lastError }
                     }
                     .controlSize(.small)
                 }
                 Spacer()
                 if message.processingState == .pending {
                     Button("忽略并归档") {
+                        aiRequests.cancel()
                         inbox.ignore(message.id)
-                        dismiss()
+                        if message.processingState == .ignored {
+                            dismiss()
+                        } else {
+                            aiError = inbox.lastError
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                 } else {
                     Button("移回待处理") {
+                        aiRequests.cancel()
                         inbox.restoreToPending(message.id)
-                        dismiss()
+                        if message.processingState == .pending {
+                            dismiss()
+                        } else {
+                            aiError = inbox.lastError
+                        }
                     }
                 }
             }
@@ -453,13 +473,19 @@ private struct MailInboxMessageDetailView: View {
         } message: {
             Text("将向 \(aiStore.configuration.endpointDisplayName) 发送主题、发件人、收件时间和正文前 \(MailAIService.maximumBodyCharacters) 字，不发送附件。")
         }
-        .alert("AI 识别未完成", isPresented: Binding(
+        .alert("邮件处理提示", isPresented: Binding(
             get: { aiError != nil },
             set: { if !$0 { aiError = nil } }
         )) {
             Button("好") { aiError = nil }
         } message: {
             Text(aiError ?? "")
+        }
+        .onChange(of: message.aiAnalysis) { _, value in
+            aiAnalysis = value
+        }
+        .onDisappear {
+            aiRequests.cancel()
         }
     }
 
@@ -528,19 +554,29 @@ private struct MailInboxMessageDetailView: View {
     }
 
     private func runAIAnalysis() {
-        Task {
-            do {
-                let result = try await aiStore.analyze(MailAIInput(
-                    subject: message.subject,
-                    sender: message.sender.displayName,
-                    receivedAt: message.receivedAt,
-                    body: message.body
+        let source = message
+        aiError = nil
+        aiRequests.start(
+            context: source,
+            currentContext: { inbox.messages.first { $0.id == source.id } },
+            operation: { [aiStore] in
+                try await aiStore.analyze(MailAIInput(
+                    subject: source.subject,
+                    sender: source.sender.displayName,
+                    receivedAt: source.receivedAt,
+                    body: source.body
                 ))
-                aiAnalysis = result
-                inbox.saveAIAnalysis(result, for: message.id)
-            } catch {
+            },
+            onSuccess: { result in
+                inbox.saveAIAnalysis(result, for: source.id)
+                aiAnalysis = message.aiAnalysis
+                if aiAnalysis != result {
+                    aiError = inbox.lastError ?? "AI 结果无法保存，请重试。"
+                }
+            },
+            onFailure: { error in
                 aiError = "\(error.localizedDescription)\n\n本机规则结果仍然保留，没有修改投递数据。"
             }
-        }
+        )
     }
 }

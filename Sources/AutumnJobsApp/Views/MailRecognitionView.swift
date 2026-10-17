@@ -1,6 +1,12 @@
 import AppKit
 import SwiftUI
 
+private struct MailRecognitionResult {
+    let draft: MailNoticeAnalysis
+    let aiAnalysis: MailAIAnalysis?
+    var errorMessage: String? = nil
+}
+
 struct MailRecognitionView: View {
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var inbox: MailInboxStore
@@ -23,6 +29,9 @@ struct MailRecognitionView: View {
     @State private var didLoadInitialMessage = false
     @State private var showingAIConsent = false
     @State private var usedAIAnalysis = false
+    @StateObject private var aiRequest = MailAnalysisRequestCoordinator<MailRecognitionDraftContext, MailRecognitionResult>()
+    private var isAnalyzing: Bool { aiRequest.isWorking }
+    @State private var analyzedSource: MailRecognitionSource?
 
     init(
         initialMessage: MailInboxMessage? = nil,
@@ -83,6 +92,9 @@ struct MailRecognitionView: View {
         .onAppear {
             loadInitialMessageIfNeeded()
         }
+        .onDisappear {
+            cancelAIAnalysis()
+        }
     }
 
     private var header: some View {
@@ -106,6 +118,7 @@ struct MailRecognitionView: View {
                 .padding(.vertical, 6)
                 .background(.quaternary.opacity(0.7), in: Capsule())
             Button("关闭") {
+                cancelAIAnalysis()
                 dismiss()
             }
             .buttonStyle(.bordered)
@@ -125,8 +138,8 @@ struct MailRecognitionView: View {
                 .controlSize(.large)
 
                 HStack {
-                    Button("识别当前内容", action: analyzeCurrentText)
-                        .disabled(sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(isAnalyzing ? "识别中…" : "识别当前内容", action: analyzeCurrentText)
+                        .disabled(isAnalyzing || sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     Button("清空", action: clear)
                         .disabled(sourceText.isEmpty && !hasAnalysis)
                     Spacer()
@@ -141,13 +154,13 @@ struct MailRecognitionView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(aiStore.isWorking || sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isAnalyzing || aiStore.isWorking || sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     Text(aiStore.configuration.isLocalEndpoint
                          ? "使用本机 AI 接口，只返回结构化草稿。"
                          : "点击后会先确认，再把邮件文本发送到 \(aiStore.configuration.endpointDisplayName)。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    if usedAIAnalysis, let messageID = initialMessage?.id {
+                    if usedAIAnalysis, let messageID = recognitionSource.cacheMessageID {
                         Button("清除已保存的 AI 结果", role: .destructive) {
                             inbox.clearAIAnalysis(for: messageID)
                             analyzeCurrentText()
@@ -161,7 +174,7 @@ struct MailRecognitionView: View {
                 }
 
                 LargeTextEditor(
-                    text: $sourceText,
+                    text: editingBinding($sourceText),
                     minimumHeight: 430,
                     placeholder: "复制邮件后点击“读取剪贴板并识别”"
                 )
@@ -217,7 +230,7 @@ struct MailRecognitionView: View {
     private var recognitionEditor: some View {
         VStack(alignment: .leading, spacing: 11) {
             MailEditorRow("通知类型") {
-                Picker("通知类型", selection: $draft.type) {
+                Picker("通知类型", selection: editingBinding($draft.type)) {
                     ForEach(supportedTypes) { type in
                         Text(type.rawValue).tag(type)
                     }
@@ -227,19 +240,25 @@ struct MailRecognitionView: View {
             }
 
             MailEditorRow("日程标题") {
-                TextField("例如：一面 · 技术面", text: $draft.title)
+                TextField("例如：一面 · 技术面", text: editingBinding($draft.title))
             }
 
             if draft.type.isInterview {
                 MailEditorRow("面试轮次") {
                     Toggle("记录轮次", isOn: Binding(
                         get: { draft.round != nil },
-                        set: { enabled in draft.round = enabled ? (draft.round ?? 1) : nil }
+                        set: { enabled in
+                            cancelAIAnalysis()
+                            draft.round = enabled ? (draft.round ?? 1) : nil
+                        }
                     ))
                     if draft.round != nil {
                         Stepper("第 \(draft.round ?? 1) 轮", value: Binding(
                             get: { draft.round ?? 1 },
-                            set: { draft.round = $0 }
+                            set: {
+                                cancelAIAnalysis()
+                                draft.round = $0
+                            }
                         ), in: 1...20)
                     }
                 }
@@ -248,10 +267,11 @@ struct MailRecognitionView: View {
             MailEditorRow("关联投递") {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 7) {
-                        TextField("搜索已有公司的投递或岗位", text: $applicationSearchText)
+                        TextField("搜索已有公司的投递或岗位", text: editingBinding($applicationSearchText))
                             .textFieldStyle(.roundedBorder)
                         if !applicationSearchText.isEmpty {
                             Button {
+                                cancelAIAnalysis()
                                 applicationSearchText = ""
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
@@ -262,7 +282,7 @@ struct MailRecognitionView: View {
                         }
                     }
 
-                    Picker("关联投递", selection: $selectedApplicationID) {
+                    Picker("关联投递", selection: editingBinding($selectedApplicationID)) {
                         Text("不关联，保存时新建投递").tag(nil as UUID?)
                         if !filteredApplicationOptions.isEmpty {
                             Divider()
@@ -290,7 +310,7 @@ struct MailRecognitionView: View {
 
             MailEditorRow("公司") {
                 VStack(alignment: .leading, spacing: 7) {
-                    TextField("搜索已有公司，或直接输入公司名称", text: $draft.companyName)
+                    TextField("搜索已有公司，或直接输入公司名称", text: editingBinding($draft.companyName))
                         .textFieldStyle(.roundedBorder)
                         .disabled(selectedApplicationID != nil)
 
@@ -311,7 +331,7 @@ struct MailRecognitionView: View {
             }
 
             MailEditorRow("岗位") {
-                TextField("未识别，可手动填写", text: $draft.position)
+                TextField("未识别，可手动填写", text: editingBinding($draft.position))
                     .disabled(selectedApplicationID != nil)
             }
 
@@ -327,6 +347,7 @@ struct MailRecognitionView: View {
                     DatePicker("开始时间", selection: startDateBinding)
                         .labelsHidden()
                     Button {
+                        cancelAIAnalysis()
                         draft.startsAt = nil
                         draft.endsAt = nil
                     } label: {
@@ -336,8 +357,11 @@ struct MailRecognitionView: View {
                     .foregroundStyle(.secondary)
                     .help("清除时间")
                 } else {
-                    Button("设置时间") { draft.startsAt = defaultStartDate }
-                        .buttonStyle(.bordered)
+                    Button("设置时间") {
+                        cancelAIAnalysis()
+                        draft.startsAt = defaultStartDate
+                    }
+                    .buttonStyle(.bordered)
                     Text("保存日程前必须设置")
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -348,6 +372,7 @@ struct MailRecognitionView: View {
                 Toggle("设置结束时间", isOn: Binding(
                     get: { draft.endsAt != nil },
                     set: { enabled in
+                        cancelAIAnalysis()
                         if enabled {
                             draft.endsAt = (draft.startsAt ?? defaultStartDate).addingTimeInterval(3_600)
                         } else {
@@ -362,7 +387,7 @@ struct MailRecognitionView: View {
             }
 
             MailEditorRow("进行形式") {
-                Picker("进行形式", selection: $draft.format) {
+                Picker("进行形式", selection: editingBinding($draft.format)) {
                     ForEach(InterviewFormat.allCases) { format in
                         Text(format.rawValue).tag(format)
                     }
@@ -372,21 +397,26 @@ struct MailRecognitionView: View {
             }
 
             MailEditorRow("会议链接") {
-                TextField("线上会议或作答链接", text: $draft.meetingURL)
+                TextField("线上会议或作答链接", text: editingBinding($draft.meetingURL))
             }
 
             MailEditorRow("地点") {
-                TextField("线下面试或考试地点", text: $draft.location)
+                TextField("线下面试或考试地点", text: editingBinding($draft.location))
             }
 
             MailEditorRow("联系人") {
-                TextField("面试官、HR 或联系人", text: $draft.interviewer)
+                TextField("面试官、HR 或联系人", text: editingBinding($draft.interviewer))
             }
         }
     }
 
     private var saveArea: some View {
         VStack(alignment: .leading, spacing: 11) {
+            if hasAnalysis && analyzedSource?.matches(sourceText: sourceText) != true {
+                Label("邮件内容已修改，请重新识别后保存。", systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             if store.activeApplications.isEmpty {
                 Label("当前没有投递记录，将使用识别出的公司和岗位新建投递。", systemImage: "plus.circle")
                     .font(.caption)
@@ -502,9 +532,10 @@ struct MailRecognitionView: View {
     }
 
     private var canSave: Bool {
-        guard !isSaving,
+        guard !isSaving, !isAnalyzing,
               !didSave,
               hasAnalysis,
+              analyzedSource?.matches(sourceText: sourceText) == true,
               let startsAt = draft.startsAt,
               !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               selectedApplicationID != nil || canCreateApplication else { return false }
@@ -537,6 +568,7 @@ struct MailRecognitionView: View {
         Binding(
             get: { draft.startsAt ?? defaultStartDate },
             set: { newValue in
+                cancelAIAnalysis()
                 draft.startsAt = newValue
                 if let end = draft.endsAt, end < newValue {
                     draft.endsAt = newValue.addingTimeInterval(3_600)
@@ -548,16 +580,18 @@ struct MailRecognitionView: View {
     private var endDateBinding: Binding<Date> {
         Binding(
             get: { draft.endsAt ?? (draft.startsAt ?? defaultStartDate).addingTimeInterval(3_600) },
-            set: { draft.endsAt = $0 }
+            set: {
+                cancelAIAnalysis()
+                draft.endsAt = $0
+            }
         )
     }
 
     private func loadInitialMessageIfNeeded() {
         guard let initialMessage, !didLoadInitialMessage else { return }
         didLoadInitialMessage = true
-        if let storedAI = initialMessage.aiAnalysis {
-            let fallback = MailNoticeParser.analyze(sourceText, receivedAt: initialMessage.receivedAt)
-            applyAnalysisDraft(storedAI.applying(to: fallback, sourceText: sourceText), usedAI: true)
+        if recognitionSource.cacheMessageID != nil, let storedAI = initialMessage.aiAnalysis {
+            analyzeCurrentText(cachedAI: storedAI)
         } else {
             analyzeCurrentText()
         }
@@ -588,12 +622,33 @@ struct MailRecognitionView: View {
     }
 
     private func analyzeCurrentText() {
-        let normalized = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else {
+        analyzeCurrentText(cachedAI: nil)
+    }
+
+    private func analyzeCurrentText(cachedAI: MailAIAnalysis?) {
+        cancelAIAnalysis()
+        let source = recognitionSource
+        guard !source.input.body.isEmpty else {
             errorMessage = "请先复制或粘贴邮件正文。"
             return
         }
-        applyAnalysisDraft(MailNoticeParser.analyze(normalized, receivedAt: initialMessage?.receivedAt), usedAI: false)
+        aiRequest.start(
+            context: aiContext,
+            currentContext: { aiContext },
+            operation: {
+                let fallback = try await MailNoticeParser.analyzeInBackground(source.input.body, receivedAt: source.input.receivedAt)
+                return MailRecognitionResult(
+                    draft: cachedAI?.applying(to: fallback, sourceText: source.input.body) ?? fallback,
+                    aiAnalysis: cachedAI
+                )
+            },
+            onSuccess: { result in
+                applyAnalysisDraft(result.draft, usedAI: result.aiAnalysis != nil)
+            },
+            onFailure: { error in
+                errorMessage = error.localizedDescription
+            }
+        )
     }
 
     private func requestAIAnalysis() {
@@ -613,32 +668,73 @@ struct MailRecognitionView: View {
         }
     }
 
+    private var recognitionSource: MailRecognitionSource {
+        MailRecognitionSource(sourceText: sourceText, initialMessage: initialMessage)
+    }
+
+    private var aiContext: MailRecognitionDraftContext {
+        MailRecognitionDraftContext(sourceText: sourceText, draft: draft,
+                                    selectedApplicationID: selectedApplicationID,
+                                    applicationSearchText: applicationSearchText)
+    }
+
+    private func editingBinding<Value>(_ binding: Binding<Value>) -> Binding<Value> {
+        Binding(
+            get: { binding.wrappedValue },
+            set: { value in
+                cancelAIAnalysis()
+                binding.wrappedValue = value
+            }
+        )
+    }
+
+    private func cancelAIAnalysis() {
+        aiRequest.cancel()
+        showingAIConsent = false
+    }
+
     private func runAIAnalysis() {
-        let normalized = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return }
-        Task {
-            do {
-                let result = try await aiStore.analyze(MailAIInput(
-                    subject: initialMessage?.subject ?? "",
-                    sender: initialMessage?.sender.displayName ?? "",
-                    receivedAt: initialMessage?.receivedAt,
-                    body: normalized
-                ))
-                let fallback = MailNoticeParser.analyze(normalized, receivedAt: initialMessage?.receivedAt)
-                applyAnalysisDraft(result.applying(to: fallback, sourceText: normalized), usedAI: true)
-                if let messageID = initialMessage?.id {
-                    inbox.saveAIAnalysis(result, for: messageID)
+        let source = recognitionSource
+        guard !source.input.body.isEmpty else { return }
+        cancelAIAnalysis()
+        let context = aiContext
+        aiRequest.start(
+            context: context,
+            currentContext: { aiContext },
+            operation: { [aiStore] in
+                let fallback = try await MailNoticeParser.analyzeInBackground(source.input.body, receivedAt: source.input.receivedAt)
+                do {
+                    let result = try await aiStore.analyze(source.input)
+                    return MailRecognitionResult(
+                        draft: result.applying(to: fallback, sourceText: source.input.body), aiAnalysis: result
+                    )
+                } catch {
+                    try Task.checkCancellation()
+                    return MailRecognitionResult(draft: fallback, aiAnalysis: nil, errorMessage: error.localizedDescription)
                 }
-            } catch {
-                if !hasAnalysis {
-                    applyAnalysisDraft(MailNoticeParser.analyze(normalized, receivedAt: initialMessage?.receivedAt), usedAI: false)
+            },
+            onSuccess: { result in
+                if result.aiAnalysis != nil || !hasAnalysis {
+                    applyAnalysisDraft(result.draft, usedAI: result.aiAnalysis != nil)
                 }
+                if let analysis = result.aiAnalysis {
+                    let currentMessage = inbox.messages.first { $0.id == source.cacheMessageID }
+                    if let messageID = source.cacheID(for: currentMessage) {
+                        inbox.saveAIAnalysis(analysis, for: messageID)
+                    }
+                }
+                if let message = result.errorMessage {
+                    errorMessage = "\(message)\n\n已保留本机规则识别结果，没有写入投递数据。"
+                }
+            },
+            onFailure: { error in
                 errorMessage = "\(error.localizedDescription)\n\n已保留本机规则识别结果，没有写入投递数据。"
             }
-        }
+        )
     }
 
     private func applyAnalysisDraft(_ analysis: MailNoticeAnalysis, usedAI: Bool) {
+        analyzedSource = recognitionSource
         draft = analysis
         hasAnalysis = true
         usedAIAnalysis = usedAI
@@ -689,11 +785,13 @@ struct MailRecognitionView: View {
 
     private func selectSuggestedApplication(at index: Int) {
         guard likelyApplicationOptions.indices.contains(index) else { return }
+        cancelAIAnalysis()
         selectedApplicationID = likelyApplicationOptions[index].id
     }
 
     private func selectSuggestedCompany(at index: Int) {
         guard selectedApplicationID == nil, suggestedCompanyNames.indices.contains(index) else { return }
+        cancelAIAnalysis()
         let name = suggestedCompanyNames[index]
         draft.companyName = name
         recognizedCompanyName = name
@@ -725,6 +823,7 @@ struct MailRecognitionView: View {
 
     private func saveRecognizedEvent() {
         guard canSave, let startsAt = draft.startsAt else { return }
+        cancelAIAnalysis()
         isSaving = true
         defer { isSaving = false }
         let applicationID: UUID
@@ -761,7 +860,8 @@ struct MailRecognitionView: View {
         let label = store.application(id: applicationID).map(applicationLabel) ?? "投递流程"
         savedMessage = "已保存到 \(label)，无需再次点击。"
         didSave = true
-        if let messageID = initialMessage?.id {
+        let currentMessage = inbox.messages.first { $0.id == initialMessage?.id }
+        if let messageID = analyzedSource?.processedMessageID(sourceText: sourceText, currentMessage: currentMessage) {
             onProcessed?(messageID, applicationID)
         }
         Task { await ReminderService.refresh(store: store) }
@@ -775,6 +875,7 @@ struct MailRecognitionView: View {
     }
 
     private func clear() {
+        cancelAIAnalysis()
         sourceText = ""
         draft = MailNoticeAnalysis()
         hasAnalysis = false
@@ -786,6 +887,7 @@ struct MailRecognitionView: View {
         isSaving = false
         didSave = false
         usedAIAnalysis = false
+        analyzedSource = nil
     }
 }
 

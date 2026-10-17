@@ -25,13 +25,15 @@ enum MailBodySanitizer {
             options: .caseInsensitive
         ) else { return html }
         let source = html as NSString
-        var result = html
-        for anchor in anchors.matches(in: html, range: NSRange(location: 0, length: source.length)).reversed() {
+        let result = NSMutableString(capacity: source.length)
+        var cursor = 0
+        // Work in the source's UTF-16 coordinates and append each span once.
+        // Repeatedly converting ranges into a changing Swift String is quadratic.
+        for anchor in anchors.matches(in: html, range: NSRange(location: 0, length: source.length)) {
             let attributes = source.substring(with: anchor.range(at: 1)) as NSString
             let attributeMatches = attributePattern.matches(in: attributes as String, range: NSRange(location: 0, length: attributes.length))
             guard let match = attributeMatches.first(where: { attributes.substring(with: $0.range(at: 1)).lowercased() == "href" }),
-                  let valueRange = (2...4).map({ match.range(at: $0) }).first(where: { $0.location != NSNotFound }),
-                  let anchorRange = Range(anchor.range, in: result) else { continue }
+                  let valueRange = (2...4).map({ match.range(at: $0) }).first(where: { $0.location != NSNotFound }) else { continue }
             let target = decodeEntities(attributes.substring(with: valueRange))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard let url = URL(string: target), let scheme = url.scheme?.lowercased(),
@@ -42,9 +44,12 @@ enum MailBodySanitizer {
                 .replacingOccurrences(of: "<", with: "&lt;")
                 .replacingOccurrences(of: ">", with: "&gt;")
             let label = source.substring(with: anchor.range(at: 2))
-            result.replaceSubrange(anchorRange, with: "\(label) (\(escapedTarget))")
+            result.append(source.substring(with: NSRange(location: cursor, length: anchor.range.location - cursor)))
+            result.append("\(label) (\(escapedTarget))")
+            cursor = NSMaxRange(anchor.range)
         }
-        return result
+        result.append(source.substring(from: cursor))
+        return result as String
     }
 
     private static func decodeEntities(_ value: String) -> String {
@@ -57,8 +62,9 @@ enum MailBodySanitizer {
             options: .caseInsensitive
         ) else { return value }
         let source = value as NSString
-        var result = value
-        for match in expression.matches(in: value, range: NSRange(location: 0, length: source.length)).reversed() {
+        let result = NSMutableString(capacity: source.length)
+        var cursor = 0
+        for match in expression.matches(in: value, range: NSRange(location: 0, length: source.length)) {
             let token = source.substring(with: match.range(at: 1)).lowercased()
             let decoded: String?
             if token.hasPrefix("#") {
@@ -69,10 +75,13 @@ enum MailBodySanitizer {
             } else {
                 decoded = entities[token]
             }
-            guard let decoded, let range = Range(match.range, in: result) else { continue }
-            result.replaceSubrange(range, with: decoded)
+            guard let decoded else { continue }
+            result.append(source.substring(with: NSRange(location: cursor, length: match.range.location - cursor)))
+            result.append(decoded)
+            cursor = NSMaxRange(match.range)
         }
-        return result
+        result.append(source.substring(from: cursor))
+        return result as String
     }
 
     private static func replacing(_ pattern: String, in value: String, with replacement: String) -> String {

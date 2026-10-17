@@ -74,6 +74,14 @@ struct MailInboxMessage: Identifiable, Codable, Hashable {
     var processedAt: Date?
     var aiAnalysis: MailAIAnalysis? = nil
 
+    /// A saved AI review can correct the local classifier without destroying
+    /// its original result. Clearing the review restores the local category.
+    var effectiveCategory: MailMessageCategory {
+        aiAnalysis?.category.mailCategory ?? category
+    }
+
+    var supportsEventImport: Bool { effectiveCategory.supportsEventImport }
+
     var analysisText: String {
         var lines: [String] = []
         if !subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

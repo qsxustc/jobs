@@ -11,24 +11,35 @@ struct LocalBackup: Identifiable, Hashable {
 enum BackupService {
     static let maximumRollingBackupCount = 20
 
-    static func encode(_ snapshot: AppSnapshot) throws -> Data {
+    /// Shared read/write policy. Kept outside user settings and the backup format
+    /// so tests can exercise boundaries without allocating production-size data.
+    struct StorageLimits {
+        var maximumBytes = AppDataLimits.maximumBackupBytes
+        var maximumPrimaryRecords = AppDataLimits.maximumPrimaryRecords
+        var maximumRelatedRecords = AppDataLimits.maximumRelatedRecords
+
+        static let standard = StorageLimits()
+    }
+
+    static func encode(_ snapshot: AppSnapshot, limits: StorageLimits = .standard) throws -> Data {
+        try validateRecordCounts(snapshot, limits: limits)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(snapshot)
+        let data = try encoder.encode(snapshot)
+        try validateByteCount(data.count, limits: limits)
+        return data
     }
 
-    static func decode(_ data: Data) throws -> AppSnapshot {
-        guard data.count <= AppDataLimits.maximumBackupBytes else {
-            throw BackupError.fileTooLarge
-        }
+    static func decode(_ data: Data, limits: StorageLimits = .standard) throws -> AppSnapshot {
+        try validateByteCount(data.count, limits: limits)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let snapshot = try decoder.decode(AppSnapshot.self, from: data)
-        return try prepare(snapshot)
+        return try prepare(snapshot, limits: limits)
     }
 
-    static func prepare(_ source: AppSnapshot) throws -> AppSnapshot {
+    static func prepare(_ source: AppSnapshot, limits: StorageLimits = .standard) throws -> AppSnapshot {
         var snapshot = source
         guard snapshot.schemaVersion > 0 else {
             throw BackupError.invalidData("数据版本号无效。")
@@ -56,7 +67,7 @@ enum BackupService {
         // ensures manual restores and subsequent exports use the new schema.
         snapshot.schemaVersion = AppSnapshot.currentSchemaVersion
 
-        try validate(snapshot)
+        try validate(snapshot, limits: limits)
         return snapshot
     }
 
@@ -71,15 +82,35 @@ enum BackupService {
         _ snapshot: AppSnapshot,
         in directory: URL,
         now: Date = Date(),
-        maximumCount: Int = maximumRollingBackupCount
+        maximumCount: Int = maximumRollingBackupCount,
+        limits: StorageLimits = .standard
     ) throws -> LocalBackup {
+        try createRollingBackup(
+            encodedSnapshot: encode(snapshot, limits: limits),
+            in: directory,
+            now: now,
+            maximumCount: maximumCount,
+            limits: limits
+        )
+    }
+
+    /// Reuses the bytes already written to the primary store so an automatic
+    /// backup does not encode the entire snapshot again on the main actor.
+    @discardableResult
+    static func createRollingBackup(
+        encodedSnapshot data: Data,
+        in directory: URL,
+        now: Date = Date(),
+        maximumCount: Int = maximumRollingBackupCount,
+        limits: StorageLimits = .standard
+    ) throws -> LocalBackup {
+        try validateByteCount(data.count, limits: limits)
         let manager = FileManager.default
         try manager.createDirectory(at: directory, withIntermediateDirectories: true)
         let milliseconds = Int64(now.timeIntervalSince1970 * 1_000)
         let url = directory.appendingPathComponent(
             "autumn-jobs-\(milliseconds)-\(UUID().uuidString.prefix(8)).json"
         )
-        let data = try encode(snapshot)
         try data.write(to: url, options: .atomic)
 
         let backups = localBackups(in: directory)
@@ -110,17 +141,26 @@ enum BackupService {
         .sorted { $0.createdAt > $1.createdAt }
     }
 
-    private static func validate(_ snapshot: AppSnapshot) throws {
-        try requireCount(snapshot.companies.count, name: "公司", maximum: AppDataLimits.maximumPrimaryRecords)
-        try requireCount(snapshot.projects.count, name: "招聘项目", maximum: AppDataLimits.maximumPrimaryRecords)
-        try requireCount(snapshot.applications.count, name: "投递", maximum: AppDataLimits.maximumPrimaryRecords)
-        try requireCount(snapshot.events.count, name: "流程事件", maximum: AppDataLimits.maximumRelatedRecords)
-        try requireCount(snapshot.todos.count, name: "待办", maximum: AppDataLimits.maximumRelatedRecords)
-        try requireCount(snapshot.statusHistory.count, name: "状态历史", maximum: AppDataLimits.maximumRelatedRecords)
-        try requireCount(snapshot.customStages?.count ?? 0, name: "自定义状态", maximum: AppDataLimits.maximumPrimaryRecords)
-        try requireCount(snapshot.tags?.count ?? 0, name: "标签", maximum: AppDataLimits.maximumPrimaryRecords)
-        try requireCount(snapshot.resumeVersions?.count ?? 0, name: "简历版本", maximum: AppDataLimits.maximumPrimaryRecords)
+    static func validateByteCount(_ count: Int, limits: StorageLimits = .standard) throws {
+        guard count <= limits.maximumBytes else { throw BackupError.fileTooLarge }
+    }
 
+    /// Array counts are constant-time; normal saves do not rebuild the indexes
+    /// needed for full relationship validation during imports and startup.
+    static func validateRecordCounts(_ snapshot: AppSnapshot, limits: StorageLimits = .standard) throws {
+        try requireCount(snapshot.companies.count, name: "公司", maximum: limits.maximumPrimaryRecords)
+        try requireCount(snapshot.projects.count, name: "招聘项目", maximum: limits.maximumPrimaryRecords)
+        try requireCount(snapshot.applications.count, name: "投递", maximum: limits.maximumPrimaryRecords)
+        try requireCount(snapshot.events.count, name: "流程事件", maximum: limits.maximumRelatedRecords)
+        try requireCount(snapshot.todos.count, name: "待办", maximum: limits.maximumRelatedRecords)
+        try requireCount(snapshot.statusHistory.count, name: "状态历史", maximum: limits.maximumRelatedRecords)
+        try requireCount(snapshot.customStages?.count ?? 0, name: "自定义状态", maximum: limits.maximumPrimaryRecords)
+        try requireCount(snapshot.tags?.count ?? 0, name: "标签", maximum: limits.maximumPrimaryRecords)
+        try requireCount(snapshot.resumeVersions?.count ?? 0, name: "简历版本", maximum: limits.maximumPrimaryRecords)
+    }
+
+    private static func validate(_ snapshot: AppSnapshot, limits: StorageLimits) throws {
+        try validateRecordCounts(snapshot, limits: limits)
         try requireUniqueIDs(snapshot.companies, name: "公司")
         try requireUniqueIDs(snapshot.projects, name: "招聘项目")
         try requireUniqueIDs(snapshot.applications, name: "投递")

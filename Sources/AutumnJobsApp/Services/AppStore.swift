@@ -35,17 +35,23 @@ final class AppStore: ObservableObject {
 
     private let storageURL: URL
     private let backupDirectoryURL: URL
+    private let storageLimits: BackupService.StorageLimits
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private var lastPersistedSnapshot: AppSnapshot?
     private var protectsUnreadableStorage = false
 
-    init(storageURL: URL? = nil, loadSampleIfEmpty: Bool = true) {
+    init(
+        storageURL: URL? = nil,
+        loadSampleIfEmpty: Bool = true,
+        storageLimits: BackupService.StorageLimits = .standard
+    ) {
         let baseURL = (FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory)
             .appendingPathComponent("AutumnJobs", isDirectory: true)
         self.storageURL = storageURL ?? baseURL.appendingPathComponent("job-data.json")
         self.backupDirectoryURL = BackupService.rollingBackupDirectory(for: self.storageURL)
+        self.storageLimits = storageLimits
 
         encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -203,6 +209,42 @@ final class AppStore: ObservableObject {
             .min()
     }
 
+    /// Resolve each application's earliest response in one history pass. Building
+    /// this metric in a view must not rescan the full history for every row.
+    var averageFirstResponseDays: Double? {
+        let stagesByID = Dictionary(customStages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var appliedDatesByID: [UUID: Date] = [:]
+        for application in applications where !application.isArchived {
+            guard let appliedAt = application.appliedAt else { continue }
+            let responded: Bool
+            if let stage = application.customStageID.flatMap({ stagesByID[$0] }) {
+                responded = [.interview, .offer, .ended].contains(stage.analysisCategory)
+            } else {
+                responded = ![.applied, .evaluating, .toApply].contains(application.status)
+            }
+            if responded { appliedDatesByID[application.id] = appliedAt }
+        }
+
+        var firstResponsesByID: [UUID: Date] = [:]
+        for history in statusHistory {
+            guard let appliedAt = appliedDatesByID[history.applicationID],
+                  history.changedAt >= appliedAt,
+                  history.toCustomName != nil || ![.evaluating, .toApply, .applied].contains(history.toStatus) else {
+                continue
+            }
+            if firstResponsesByID[history.applicationID].map({ history.changedAt < $0 }) ?? true {
+                firstResponsesByID[history.applicationID] = history.changedAt
+            }
+        }
+        guard !firstResponsesByID.isEmpty else { return nil }
+        var totalDays = 0.0
+        for (id, responseDate) in firstResponsesByID {
+            guard let appliedAt = appliedDatesByID[id] else { continue }
+            totalDays += max(0, responseDate.timeIntervalSince(appliedAt) / 86_400)
+        }
+        return totalDays / Double(firstResponsesByID.count)
+    }
+
     func interviewCount(for applicationID: UUID) -> Int {
         events.filter { $0.applicationID == applicationID && $0.type.isInterview && $0.result != .cancelled }.count
     }
@@ -324,10 +366,36 @@ final class AppStore: ObservableObject {
         guard forms.count <= max(0, AppDataLimits.maximumPrimaryRecords - applications.count) else {
             throw CSVError.tooManyRecords
         }
-        removeOrphanedCompaniesAndProjects()
+        // Stage the whole batch locally. Mutating @Published arrays for every
+        // imported row repeatedly publishes and copies their growing contents.
+        var batch = currentSnapshot()
+        let referencedProjectIDs = Set(applications.compactMap(\.projectID))
+        let referencedCompanyIDs = Set(applications.map(\.companyID))
+        batch.projects.removeAll { !referencedProjectIDs.contains($0.id) }
+        batch.companies.removeAll { !referencedCompanyIDs.contains($0.id) }
+        var stages = customStages
+        var importedTags = tags
+        var resumes = resumeVersions
+        var companyIndices = importedNameIndices(batch.companies, name: \.name)
+        var projectIndices: [ImportProjectKey: Int] = [:]
+        for (index, project) in batch.projects.enumerated() {
+            let key = ImportProjectKey(companyID: project.companyID, name: importedNameKey(project.name))
+            if projectIndices[key] == nil { projectIndices[key] = index }
+        }
+        var stageIndices = importedNameIndices(stages, name: \.name)
+        var tagIndices = importedNameIndices(importedTags, name: \.name)
+        var resumeIndices = importedNameIndices(resumes, name: \.name)
+        var stagesByID = Dictionary(stages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var tagOrderByID = Dictionary(importedTags.enumerated().map { ($0.element.id, $0.offset) },
+                                      uniquingKeysWith: { first, _ in first })
+        var resumeIDs = Set(resumes.map(\.id))
+        let companyByID = Dictionary(batch.companies.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let projectByID = Dictionary(batch.projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var importedCount = 0
         var skippedDuplicateCount = 0
-        var importKeys = Set(applications.compactMap(importKey))
+        var importKeys = Set(applications.compactMap {
+            importKey($0, companiesByID: companyByID, projectsByID: projectByID)
+        })
 
         for form in forms {
             let key = importKey(form)
@@ -337,24 +405,64 @@ final class AppStore: ObservableObject {
             }
             var prepared = form
             if !form.importedCustomStageName.isEmpty {
-                prepared.customStageID = ensureCustomStage(name: form.importedCustomStageName, colorKey: "indigo", isTerminal: false)
+                let index = ensureImportedRecord(name: form.importedCustomStageName, records: &stages, indices: &stageIndices) {
+                    CustomStage(name: $0, colorKey: "indigo", order: $1)
+                }
+                prepared.customStageID = stages[index].id
+                stagesByID[stages[index].id] = stages[index]
             }
             for name in form.importedTagNames {
-                prepared.tagIDs.insert(ensureTag(name: name, colorKey: "blue"))
+                let index = ensureImportedRecord(name: name, records: &importedTags, indices: &tagIndices) { name, _ in
+                    JobTag(name: name, colorKey: "blue")
+                }
+                prepared.tagIDs.insert(importedTags[index].id)
+                tagOrderByID[importedTags[index].id] = index
             }
             if !form.importedResumeName.isEmpty {
-                prepared.resumeVersionID = ensureResumeVersion(name: form.importedResumeName)
+                let index = ensureImportedRecord(name: form.importedResumeName, records: &resumes, indices: &resumeIndices) { name, _ in
+                    ResumeVersion(name: name)
+                }
+                prepared.resumeVersionID = resumes[index].id
+                resumeIDs.insert(resumes[index].id)
             }
 
-            _ = upsertApplication(
-                id: nil,
-                data: prepared,
-                updateSharedMetadata: false
+            let companyIndex = ensureImportedRecord(name: prepared.companyName, records: &batch.companies, indices: &companyIndices) { name, _ in
+                Company(name: name, industry: prepared.companyIndustry, nature: prepared.companyNature,
+                        website: prepared.companyWebsite, recruitmentURL: prepared.recruitmentURL)
+            }
+            let companyID = batch.companies[companyIndex].id
+            var projectID: UUID?
+            let projectName = resolvedProjectName(for: prepared)
+            if !projectName.isEmpty {
+                let key = ImportProjectKey(companyID: companyID, name: importedNameKey(projectName))
+                if let index = projectIndices[key] {
+                    projectID = batch.projects[index].id
+                } else {
+                    let project = RecruitmentProject(companyID: companyID, name: projectName, type: prepared.projectType,
+                                                     url: prepared.projectURL, deadline: prepared.projectDeadline)
+                    projectIndices[key] = batch.projects.count
+                    batch.projects.append(project)
+                    projectID = project.id
+                }
+            }
+            let validStageID = prepared.customStageID.flatMap { stagesByID[$0]?.id }
+            let validTagIDs = prepared.tagIDs.compactMap { id in tagOrderByID[id].map { (id: id, order: $0) } }
+                .sorted { $0.order < $1.order }.map(\.id)
+            let validResumeID = prepared.resumeVersionID.flatMap { resumeIDs.contains($0) ? $0 : nil }
+            let application = makeApplication(
+                companyID: companyID, projectID: projectID, data: prepared,
+                customStageID: validStageID, tagIDs: validTagIDs, resumeVersionID: validResumeID
             )
+            batch.applications.append(application)
+            batch.statusHistory.append(StatusHistory(applicationID: application.id, fromStatus: nil, toStatus: prepared.status,
+                                                     toCustomName: validStageID.flatMap { stagesByID[$0]?.name }))
             importedCount += 1
         }
 
-        removeOrphanedCompaniesAndProjects()
+        batch.customStages = stages
+        batch.tags = importedTags
+        batch.resumeVersions = resumes
+        apply(batch)
         guard persist() else {
             throw AppStoreError.persistenceFailed(lastSaveError ?? "导入数据保存失败。")
         }
@@ -461,28 +569,10 @@ final class AppStore: ObservableObject {
                 ))
             }
         } else {
-            let application = JobApplication(
-                companyID: companyID,
-                projectID: projectID,
-                position: data.position.trimmingCharacters(in: .whitespacesAndNewlines),
-                category: data.category,
-                department: data.department,
-                location: data.location,
-                jdURL: data.jdURL,
-                jdText: data.jdText.nilIfBlank,
-                requirements: data.requirements.nilIfBlank,
-                channel: data.channel,
-                referrer: data.referrer,
-                appliedAt: data.appliedAt,
-                status: data.status,
-                customStageID: validCustomStageID,
-                tagIDs: validTagIDs,
-                resumeVersionID: validResumeVersionID,
-                priority: data.priority,
-                salary: data.salary,
-                offerSalary: data.offerSalary,
-                notes: data.notes,
-                updatedAt: now
+            let application = makeApplication(
+                companyID: companyID, projectID: projectID, data: data,
+                customStageID: validCustomStageID, tagIDs: validTagIDs, resumeVersionID: validResumeVersionID,
+                now: now
             )
             applications.append(application)
             statusHistory.append(StatusHistory(
@@ -494,6 +584,22 @@ final class AppStore: ObservableObject {
             applicationID = application.id
         }
         return applicationID
+    }
+
+    private func makeApplication(
+        companyID: UUID, projectID: UUID?, data: ApplicationFormData,
+        customStageID: UUID?, tagIDs: [UUID], resumeVersionID: UUID?, now: Date = Date()
+    ) -> JobApplication {
+        JobApplication(
+            companyID: companyID, projectID: projectID,
+            position: data.position.trimmingCharacters(in: .whitespacesAndNewlines),
+            category: data.category, department: data.department, location: data.location,
+            jdURL: data.jdURL, jdText: data.jdText.nilIfBlank, requirements: data.requirements.nilIfBlank,
+            channel: data.channel, referrer: data.referrer, appliedAt: data.appliedAt, status: data.status,
+            customStageID: customStageID, tagIDs: tagIDs, resumeVersionID: resumeVersionID,
+            priority: data.priority, salary: data.salary, offerSalary: data.offerSalary,
+            notes: data.notes, updatedAt: now
+        )
     }
 
     func updateStatus(applicationID: UUID, to status: ApplicationStatus) {
@@ -564,7 +670,11 @@ final class AppStore: ObservableObject {
     }
 
     @discardableResult
-    func saveEvent(id: UUID? = nil, applicationID: UUID, data: EventFormData) -> UUID {
+    func saveEvent(id: UUID? = nil, applicationID: UUID, data: EventFormData) -> UUID? {
+        guard application(id: applicationID) != nil else {
+            lastSaveError = "日程未保存：关联的投递记录已不存在，请关闭当前编辑页并重新选择投递。"
+            return nil
+        }
         let normalizedTitle = data.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedEnd = data.endsAt.map { max($0, data.startsAt) }
         let normalizedReminders = Array(Set(data.reminderMinutes.filter {
@@ -620,7 +730,7 @@ final class AppStore: ObservableObject {
             applications[appIndex].updatedAt = Date()
             statusHistory.append(StatusHistory(applicationID: applicationID, fromStatus: old, toStatus: .interviewing, note: "添加面试安排"))
         }
-        _ = persist()
+        guard persist() else { return nil }
         return eventID
     }
 
@@ -800,13 +910,13 @@ final class AppStore: ObservableObject {
     }
 
     func replace(with snapshot: AppSnapshot) throws {
-        let prepared = try BackupService.prepare(snapshot)
+        let prepared = try BackupService.prepare(snapshot, limits: storageLimits)
+        let previousSnapshot = currentSnapshot()
         // Preserve one last recoverable copy of the current state before a
-        // restore replaces it. A failure here does not make valid imported data
-        // unusable; it is surfaced separately in Settings.
-        createRollingBackup(for: currentSnapshot())
+        // valid restore replaces it. Validate its encoded size before creating
+        // that copy so a rejected restore does not rotate existing backups.
         apply(prepared)
-        guard persist(allowReplacingUnreadableStorage: true) else {
+        guard persist(allowReplacingUnreadableStorage: true, backupBeforeReplacing: previousSnapshot) else {
             throw AppStoreError.persistenceFailed(lastSaveError ?? "恢复后的数据无法保存。")
         }
     }
@@ -830,13 +940,14 @@ final class AppStore: ObservableObject {
         guard FileManager.default.fileExists(atPath: storageURL.path) else { return false }
         do {
             let values = try storageURL.resourceValues(forKeys: [.fileSizeKey])
-            if let fileSize = values.fileSize, fileSize > AppDataLimits.maximumBackupBytes {
-                throw BackupError.fileTooLarge
+            if let fileSize = values.fileSize {
+                try BackupService.validateByteCount(fileSize, limits: storageLimits)
             }
             let data = try Data(contentsOf: storageURL, options: .mappedIfSafe)
+            try BackupService.validateByteCount(data.count, limits: storageLimits)
             let decoded = try decoder.decode(AppSnapshot.self, from: data)
             let originalSchemaVersion = decoded.schemaVersion
-            let snapshot = try BackupService.prepare(decoded)
+            let snapshot = try BackupService.prepare(decoded, limits: storageLimits)
             apply(snapshot)
             // A failed migration write must roll back to the data that was just read,
             // rather than the empty snapshot created during initialization.
@@ -860,7 +971,10 @@ final class AppStore: ObservableObject {
     }
 
     @discardableResult
-    private func persist(allowReplacingUnreadableStorage: Bool = false) -> Bool {
+    private func persist(
+        allowReplacingUnreadableStorage: Bool = false,
+        backupBeforeReplacing previousSnapshot: AppSnapshot? = nil
+    ) -> Bool {
         let candidate = currentSnapshot()
         guard !protectsUnreadableStorage || allowReplacingUnreadableStorage else {
             if let lastPersistedSnapshot { apply(lastPersistedSnapshot) }
@@ -868,15 +982,23 @@ final class AppStore: ObservableObject {
             return false
         }
         do {
+            try BackupService.validateRecordCounts(candidate, limits: storageLimits)
+            let data = try encoder.encode(candidate)
+            try BackupService.validateByteCount(data.count, limits: storageLimits)
+            if let previousSnapshot {
+                createRollingBackup(encodedSnapshot: {
+                    try BackupService.encode(previousSnapshot, limits: storageLimits)
+                })
+            }
             try FileManager.default.createDirectory(
                 at: storageURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
-            try encoder.encode(candidate).write(to: storageURL, options: .atomic)
+            try data.write(to: storageURL, options: .atomic)
             protectsUnreadableStorage = false
             lastPersistedSnapshot = candidate
             lastSaveError = nil
-            createRollingBackup(for: candidate)
+            createRollingBackup(encodedSnapshot: { data })
             return true
         } catch {
             if let lastPersistedSnapshot {
@@ -948,23 +1070,44 @@ final class AppStore: ObservableObject {
         return tag.id
     }
 
-    private func ensureResumeVersion(name: String) -> UUID {
-        let normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let existing = resumeVersions.first(where: {
-            $0.name.caseInsensitiveCompare(normalizedName) == .orderedSame
-        }) {
-            return existing.id
-        }
-        let resume = ResumeVersion(name: normalizedName)
-        resumeVersions.append(resume)
-        return resume.id
-    }
-
     private struct ImportKey: Hashable {
         let company: String
         let project: String
         let position: String
         let appliedAtSecond: Int64?
+    }
+
+    private struct ImportProjectKey: Hashable {
+        let companyID: UUID
+        let name: String
+    }
+
+    /// Foundation case folding matches caseInsensitiveCompare, including names
+    /// such as “Straße”/“STRASSE” that lowercased() alone cannot unify.
+    private func importedNameKey(_ value: String) -> String {
+        value.folding(options: .caseInsensitive, locale: nil)
+    }
+
+    private func importedNameIndices<T>(_ records: [T], name: KeyPath<T, String>) -> [String: Int] {
+        var indices: [String: Int] = [:]
+        for (index, record) in records.enumerated() {
+            let key = importedNameKey(record[keyPath: name])
+            if indices[key] == nil { indices[key] = index }
+        }
+        return indices
+    }
+
+    private func ensureImportedRecord<T>(
+        name: String, records: inout [T], indices: inout [String: Int],
+        create: (String, Int) -> T
+    ) -> Int {
+        let normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = importedNameKey(normalizedName)
+        if let index = indices[key] { return index }
+        let index = records.count
+        records.append(create(normalizedName, index))
+        indices[key] = index
+        return index
     }
 
     private func importKey(_ form: ApplicationFormData) -> ImportKey {
@@ -987,11 +1130,14 @@ final class AppStore: ObservableObject {
         return hasDetails ? (type.isEmpty ? "未命名项目" : type) : ""
     }
 
-    private func importKey(_ application: JobApplication) -> ImportKey? {
-        guard let company = company(for: application) else { return nil }
+    private func importKey(
+        _ application: JobApplication,
+        companiesByID: [UUID: Company], projectsByID: [UUID: RecruitmentProject]
+    ) -> ImportKey? {
+        guard let company = companiesByID[application.companyID] else { return nil }
         return ImportKey(
             company: normalizedImportText(company.name),
-            project: normalizedImportText(project(for: application)?.name ?? ""),
+            project: normalizedImportText(application.projectID.flatMap { projectsByID[$0]?.name } ?? ""),
             position: normalizedImportText(application.position),
             appliedAtSecond: application.appliedAt.map { Int64($0.timeIntervalSince1970.rounded(.down)) }
         )
@@ -1009,11 +1155,12 @@ final class AppStore: ObservableObject {
         value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    private func createRollingBackup(for snapshot: AppSnapshot) {
+    private func createRollingBackup(encodedSnapshot: () throws -> Data) {
         do {
             _ = try BackupService.createRollingBackup(
-                snapshot,
-                in: backupDirectoryURL
+                encodedSnapshot: encodedSnapshot(),
+                in: backupDirectoryURL,
+                limits: storageLimits
             )
             refreshLocalBackups()
             lastBackupError = nil

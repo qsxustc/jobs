@@ -72,9 +72,10 @@ final class MailAIStore: ObservableObject {
 
     func analyze(_ input: MailAIInput) async throws -> MailAIAnalysis {
         guard !isWorking else { throw MailAIServiceError.requestFailed("已有 AI 请求正在进行，请稍候。") }
+        guard configuration.isEnabled else { throw MailAIServiceError.disabled }
         isWorking = true
         defer { isWorking = false }
-        let key = try keyStore.readAPIKey()
+        let key = configuration.usesAPIKey ? try keyStore.readAPIKey() : nil
         return try await MailAIService(
             configuration: configuration,
             apiKey: key,

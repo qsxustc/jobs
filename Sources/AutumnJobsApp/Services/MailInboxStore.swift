@@ -16,6 +16,16 @@ enum MailSyncState: Equatable {
     }
 }
 
+enum MailInboxPersistenceError: LocalizedError {
+    case failed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .failed(let message): return message
+        }
+    }
+}
+
 @MainActor
 final class MailInboxStore: ObservableObject {
     @Published private(set) var messages: [MailInboxMessage] = []
@@ -34,7 +44,12 @@ final class MailInboxStore: ObservableObject {
     private let pollingSleep: @MainActor (Duration) async throws -> Void
     private let clientFactory: MailClientFactory
     private var pollingTask: Task<Void, Never>?
+    private var synchronizationTask: Task<Void, Never>?
     private var synchronizationGeneration = 0
+    private var persistedMessages: [MailInboxMessage] = []
+    private var protectsUnreadableStorage = false
+    private var lastPersistenceError: String?
+    private var credentialRecoveryError: String?
 
     init(
         storageURL: URL? = nil,
@@ -56,17 +71,18 @@ final class MailInboxStore: ObservableObject {
 
     var pendingMessages: [MailInboxMessage] {
         messages
-            .filter { $0.processingState == .pending && $0.category.isRecruitingRelated }
+            .filter { $0.processingState == .pending && $0.effectiveCategory.isRecruitingRelated }
             .sorted { $0.receivedAt > $1.receivedAt }
     }
 
     deinit {
         pollingTask?.cancel()
+        synchronizationTask?.cancel()
     }
 
     var processedMessages: [MailInboxMessage] {
         messages
-            .filter { $0.processingState != .pending && $0.category.isRecruitingRelated }
+            .filter { $0.processingState != .pending && $0.effectiveCategory.isRecruitingRelated }
             .sorted { $0.receivedAt > $1.receivedAt }
     }
 
@@ -83,6 +99,14 @@ final class MailInboxStore: ObservableObject {
     }
 
     func saveSettings(_ newValue: MailInboxSettings, passwordUpdate: MailPasswordUpdate) throws {
+        guard !protectsUnreadableStorage else {
+            let message = unreadableStorageMessage
+            recordPersistenceFailure(message)
+            throw MailInboxPersistenceError.failed(message)
+        }
+        if let credentialRecoveryError, case .keep = passwordUpdate {
+            throw MailInboxPersistenceError.failed(credentialRecoveryError)
+        }
         var normalized = newValue
         normalized.host = normalized.host.trimmingCharacters(in: .whitespacesAndNewlines)
         normalized.username = normalized.username.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -95,10 +119,18 @@ final class MailInboxStore: ObservableObject {
             || settings.port != normalized.port
             || settings.username.caseInsensitiveCompare(normalized.username) != .orderedSame
 
+        let previousSettings = settings
+        let previousAccountEmail = accountEmail
+        let previousPassword = try credentialStore.readPassword()
+        let previouslyRequiredCredentialRecovery = credentialRecoveryError != nil
+        let shouldResumePolling = settings.automaticSyncEnabled && (pollingTask != nil || isSyncing)
+        var credentialsChanged = false
+
         switch passwordUpdate {
         case .keep:
             if identityChanged {
                 try credentialStore.deletePassword()
+                credentialsChanged = true
             }
         case .replace(let password):
             guard !password.isEmpty else { throw GenericMailError.missingPassword }
@@ -106,12 +138,14 @@ final class MailInboxStore: ObservableObject {
                 throw GenericMailError.unsafeCredential
             }
             try credentialStore.savePassword(password)
+            credentialsChanged = true
         case .remove:
             try credentialStore.deletePassword()
+            credentialsChanged = true
         }
 
         cancelPolling()
-        synchronizationGeneration &+= 1
+        cancelSynchronization()
         hasStoredPassword = ((try? credentialStore.readPassword()) ?? nil)?.isEmpty == false
         if !hasStoredPassword { normalized.automaticSyncEnabled = false }
         settings = normalized
@@ -119,12 +153,44 @@ final class MailInboxStore: ObservableObject {
         lastError = nil
         lastWarning = nil
         syncState = .idle
-        persist()
+        guard persist() else {
+            settings = previousSettings
+            accountEmail = previousAccountEmail
+            let saveError = lastPersistenceError ?? "邮件缓存保存失败。"
+            if credentialsChanged {
+                do {
+                    if let previousPassword, !previouslyRequiredCredentialRecovery {
+                        try credentialStore.savePassword(previousPassword)
+                    } else {
+                        try credentialStore.deletePassword()
+                    }
+                } catch {
+                    settings.automaticSyncEnabled = false
+                    var message = "\(saveError) 邮箱凭据还原失败：\(error.localizedDescription)。"
+                    do {
+                        // Never leave a new account's password attached to the old
+                        // account on disk when restoring the previous secret failed.
+                        try credentialStore.deletePassword()
+                    } catch {
+                        message += "无法清除未还原的邮箱凭据：\(error.localizedDescription)。"
+                    }
+                    hasStoredPassword = false
+                    message += "自动收取已停止；重新保存邮箱设置和密码前，已阻止连接邮箱。"
+                    credentialRecoveryError = message
+                    recordPersistenceFailure(message)
+                    throw MailInboxPersistenceError.failed(message)
+                }
+            }
+            hasStoredPassword = !previouslyRequiredCredentialRecovery && previousPassword?.isEmpty == false
+            if shouldResumePolling && credentialRecoveryError == nil { startPolling() }
+            throw MailInboxPersistenceError.failed(saveError)
+        }
+        credentialRecoveryError = nil
+        lastError = nil
+        syncState = .idle
 
         if settings.automaticSyncEnabled {
-            Task { @MainActor [weak self] in
-                await self?.synchronizeLatest()
-            }
+            _ = beginSynchronization()
         }
     }
 
@@ -132,7 +198,7 @@ final class MailInboxStore: ObservableObject {
         disableAutomaticSync()
         try credentialStore.deletePassword()
         hasStoredPassword = false
-        lastError = nil
+        if lastPersistenceError == nil { lastError = nil }
     }
 
     func testConnection() async throws {
@@ -141,7 +207,16 @@ final class MailInboxStore: ObservableObject {
     }
 
     func synchronizeLatest() async {
-        guard !isSyncing else { return }
+        guard !Task.isCancelled, let task = beginSynchronization() else { return }
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func beginSynchronization() -> Task<Void, Never>? {
+        guard synchronizationTask == nil else { return nil }
 
         synchronizationGeneration &+= 1
         let generation = synchronizationGeneration
@@ -149,26 +224,57 @@ final class MailInboxStore: ObservableObject {
         lastError = nil
         lastWarning = nil
 
+        let client: MailReceiving
         do {
-            let client = try configuredClient()
-            let limit = min(max(settings.latestSyncLimit, 1), 50)
-            let imported = try await client.fetchLatest(limit: limit)
-            guard synchronizationGeneration == generation else { return }
-            _ = ingest(imported.messages)
-            lastWarning = imported.warning
-            accountEmail = settings.username
-            if let interruption = imported.interruption {
-                fail("同步中断，已保留本次成功读取的 \(imported.messages.count) 封邮件：\(interruption)")
-            } else {
-                lastSyncedAt = Date()
-                syncState = settings.automaticSyncEnabled ? .watching : .idle
-            }
-            if settings.automaticSyncEnabled { startPolling() }
+            client = try configuredClient()
         } catch {
-            guard synchronizationGeneration == generation else { return }
             fail(error.localizedDescription)
             if settings.automaticSyncEnabled { startPolling() }
+            return nil
         }
+        let limit = min(max(settings.latestSyncLimit, 1), 50)
+        let task = Task { @MainActor [weak self] in
+            do {
+                try Task.checkCancellation()
+                let imported = try await client.fetchLatest(limit: limit)
+                try Task.checkCancellation()
+                self?.completeSynchronization(imported, generation: generation)
+            } catch {
+                self?.completeSynchronization(error: error, generation: generation, cancelled: Task.isCancelled)
+            }
+        }
+        synchronizationTask = task
+        return task
+    }
+
+    private func completeSynchronization(_ imported: MailFetchResult, generation: Int) {
+        guard synchronizationGeneration == generation else { return }
+        synchronizationTask = nil
+        _ = ingest(imported.messages)
+        guard lastPersistenceError == nil else {
+            if settings.automaticSyncEnabled { startPolling() }
+            return
+        }
+        lastWarning = imported.warning
+        accountEmail = settings.username
+        if let interruption = imported.interruption {
+            fail("同步中断，已保留本次成功读取的 \(imported.messages.count) 封邮件：\(interruption)")
+        } else {
+            lastSyncedAt = Date()
+            syncState = settings.automaticSyncEnabled ? .watching : .idle
+        }
+        if settings.automaticSyncEnabled { startPolling() }
+    }
+
+    private func completeSynchronization(error: Error, generation: Int, cancelled: Bool) {
+        guard synchronizationGeneration == generation else { return }
+        synchronizationTask = nil
+        if cancelled || error is CancellationError {
+            syncState = settings.automaticSyncEnabled ? .watching : .idle
+        } else {
+            fail(error.localizedDescription)
+        }
+        if settings.automaticSyncEnabled { startPolling() }
     }
 
     func enableAutomaticSync() async {
@@ -179,22 +285,26 @@ final class MailInboxStore: ObservableObject {
             fail(error.localizedDescription)
             return
         }
+        let wasEnabled = settings.automaticSyncEnabled
         settings.automaticSyncEnabled = true
-        persist()
+        guard persist() else {
+            settings.automaticSyncEnabled = wasEnabled
+            return
+        }
         await synchronizeLatest()
     }
 
     func disableAutomaticSync() {
         settings.automaticSyncEnabled = false
-        synchronizationGeneration &+= 1
         cancelPolling()
+        cancelSynchronization()
         syncState = .idle
         persist()
     }
 
     func stopForApplicationTermination() {
-        synchronizationGeneration &+= 1
         cancelPolling()
+        cancelSynchronization()
         syncState = .idle
     }
 
@@ -235,24 +345,39 @@ final class MailInboxStore: ObservableObject {
 
     @discardableResult
     func ingest(_ incoming: [MailInboxMessage]) -> Int {
-        var knownProviderIDs = Set(messages.map { "\($0.provider)|\($0.providerMessageID)" })
+        var providerIndices: [ProviderMessageKey: Int] = [:]
+        for index in messages.indices {
+            providerIndices[ProviderMessageKey(messages[index])] = index
+        }
         var knownRFCIDs = Set(messages.map(\.rfcMessageID).filter { !$0.isEmpty })
         var inserted = 0
-        var refreshedBody = false
+        var refreshed = false
 
         for message in incoming {
-            let scopedProviderID = "\(message.provider)|\(message.providerMessageID)"
-            guard knownProviderIDs.insert(scopedProviderID).inserted else {
+            let key = ProviderMessageKey(message)
+            var existingIndex = providerIndices[key]
+            if existingIndex == nil, !message.rfcMessageID.isEmpty,
+               let legacyID = MailMessageIdentity.legacyProviderID(for: message.providerMessageID, provider: message.provider) {
+                var legacyKey = key
+                legacyKey.providerMessageID = legacyID
+                if let index = providerIndices[legacyKey] {
+                    // Upgrade only a proven match in the same account. Keeping the
+                    // existing object preserves its UUID, review state and AI result.
+                    messages[index].providerMessageID = message.providerMessageID
+                    providerIndices.removeValue(forKey: legacyKey)
+                    providerIndices[key] = index
+                    existingIndex = index
+                    refreshed = true
+                }
+            }
+            if let index = existingIndex {
                 // Re-sync can recover URLs stripped by older HTML parsing.
-                // Keep the cached identity, review state, and linked application.
-                if message.bodyFormat == "HTML",
-                   let index = messages.firstIndex(where: {
-                       $0.provider == message.provider && $0.providerMessageID == message.providerMessageID &&
-                       $0.rfcMessageID == message.rfcMessageID
-                   }),
-                   messages[index].body != message.body {
+                if message.bodyFormat == "HTML", messages[index].body != message.body {
                     messages[index].body = message.body
-                    refreshedBody = true
+                    messages[index].category = message.category
+                    messages[index].confidence = message.confidence
+                    messages[index].aiAnalysis = nil
+                    refreshed = true
                 }
                 continue
             }
@@ -260,21 +385,41 @@ final class MailInboxStore: ObservableObject {
                !knownRFCIDs.insert(message.rfcMessageID).inserted {
                 continue
             }
+            providerIndices[key] = messages.count
             messages.append(message)
             inserted += 1
         }
 
-        if inserted > 0 || refreshedBody {
+        if inserted > 0 || refreshed {
             messages.sort { $0.receivedAt > $1.receivedAt }
             if messages.count > Self.maximumStoredMessages {
                 messages = Array(messages.prefix(Self.maximumStoredMessages))
             }
-            persist()
+            guard persist() else { return 0 }
+        } else if lastPersistenceError != nil {
+            // Retry a previous failed write even when the server has no new mail.
+            // An unreadable cache remains protected until it is recovered externally.
+            _ = persist()
         }
         return inserted
     }
 
+    private struct ProviderMessageKey: Hashable {
+        var provider: String
+        var providerMessageID: String
+        var rfcMessageID: String
+
+        init(_ message: MailInboxMessage) {
+            provider = message.provider
+            providerMessageID = message.providerMessageID
+            rfcMessageID = message.rfcMessageID
+        }
+    }
+
     private func configuredClient() throws -> MailReceiving {
+        if let credentialRecoveryError {
+            throw MailInboxPersistenceError.failed(credentialRecoveryError)
+        }
         guard settings.isConfigured else {
             if settings.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 throw GenericMailError.invalidHost
@@ -307,7 +452,14 @@ final class MailInboxStore: ObservableObject {
                     return
                 }
                 guard !Task.isCancelled, self?.settings.automaticSyncEnabled == true else { return }
-                await self?.synchronizeLatest()
+                // The worker only holds this store weakly across network I/O.
+                // Keeping an async self call here would retain it until I/O ends.
+                guard let task = self?.beginSynchronization() else { continue }
+                await withTaskCancellationHandler {
+                    await task.value
+                } onCancel: {
+                    task.cancel()
+                }
             }
         }
     }
@@ -315,6 +467,12 @@ final class MailInboxStore: ObservableObject {
     private func cancelPolling() {
         pollingTask?.cancel()
         pollingTask = nil
+    }
+
+    private func cancelSynchronization() {
+        synchronizationGeneration &+= 1
+        synchronizationTask?.cancel()
+        synchronizationTask = nil
     }
 
     private func fail(_ message: String) {
@@ -330,17 +488,34 @@ final class MailInboxStore: ObservableObject {
             decoder.dateDecodingStrategy = .iso8601
             let snapshot = try decoder.decode(MailInboxSnapshot.self, from: data)
             messages = snapshot.messages
+            persistedMessages = snapshot.messages
             settings = snapshot.settings
             if snapshot.schemaVersion < 3 {
                 // Legacy automatic collection cannot resume until a standard mail server is configured.
                 settings.automaticSyncEnabled = false
             }
         } catch {
-            lastError = "邮件缓存读取失败：\(error.localizedDescription)"
+            protectsUnreadableStorage = true
+            recordPersistenceFailure("邮件缓存读取失败：\(error.localizedDescription)")
         }
     }
 
-    private func persist() {
+    private var unreadableStorageMessage: String {
+        "邮件缓存无法读取，为避免覆盖原文件，本次修改未保存。请先恢复有效的邮件缓存并重新打开应用。"
+    }
+
+    private func recordPersistenceFailure(_ message: String) {
+        lastPersistenceError = message
+        fail(message)
+    }
+
+    @discardableResult
+    private func persist() -> Bool {
+        guard !protectsUnreadableStorage else {
+            messages = persistedMessages
+            recordPersistenceFailure(unreadableStorageMessage)
+            return false
+        }
         do {
             try FileManager.default.createDirectory(
                 at: storageURL.deletingLastPathComponent(),
@@ -351,8 +526,21 @@ final class MailInboxStore: ObservableObject {
             encoder.dateEncodingStrategy = .iso8601
             let snapshot = MailInboxSnapshot(messages: messages, settings: settings)
             try encoder.encode(snapshot).write(to: storageURL, options: .atomic)
+            persistedMessages = messages
+            if let credentialRecoveryError {
+                fail(credentialRecoveryError)
+            } else if let previousError = lastPersistenceError, lastError == previousError {
+                lastError = nil
+                if syncState == .failed(previousError) {
+                    syncState = pollingTask == nil ? .idle : .watching
+                }
+            }
+            lastPersistenceError = nil
+            return true
         } catch {
-            lastError = "邮件缓存保存失败：\(error.localizedDescription)"
+            messages = persistedMessages
+            recordPersistenceFailure("邮件缓存保存失败：\(error.localizedDescription)")
+            return false
         }
     }
 }

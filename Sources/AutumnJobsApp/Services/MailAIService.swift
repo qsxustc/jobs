@@ -127,6 +127,115 @@ private final class MailAINoRedirectDelegate: NSObject, URLSessionTaskDelegate, 
     }
 }
 
+/// Receive chunks directly so a provider cannot bypass the memory limit with a
+/// missing, understated, or compressed Content-Length. The lock also covers a
+/// cancellation arriving before the URLSession task has been installed.
+private final class MailAIResponseReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private typealias Response = (Data, URLResponse)
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private var continuation: CheckedContinuation<Response, Error>?
+    private var response: URLResponse?
+    private var body = Data()
+    private var isFinished = false
+
+    func receive(_ request: URLRequest, session: URLSession) async throws -> (Data, URLResponse) {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.dataTask(with: request)
+                task.delegate = self
+                lock.lock()
+                guard !isFinished else {
+                    lock.unlock()
+                    task.cancel()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.continuation = continuation
+                self.task = task
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            self.finish(.failure(CancellationError()), cancelTask: true)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard response.expectedContentLength <= Int64(MailAIService.maximumResponseBytes) else {
+            finish(.failure(MailAIServiceError.responseTooLarge), cancelTask: true)
+            completionHandler(.cancel)
+            return
+        }
+        lock.lock()
+        let shouldReceive = !isFinished
+        if shouldReceive { self.response = response }
+        lock.unlock()
+        completionHandler(shouldReceive ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        guard !isFinished else {
+            lock.unlock()
+            return
+        }
+        guard data.count <= MailAIService.maximumResponseBytes - body.count else {
+            lock.unlock()
+            finish(.failure(MailAIServiceError.responseTooLarge), cancelTask: true)
+            return
+        }
+        body.append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let result: Result<Response, Error>
+        if let error {
+            result = .failure(error)
+        } else if let response {
+            result = .success((body, response))
+        } else {
+            result = .failure(URLError(.badServerResponse))
+        }
+        lock.unlock()
+        finish(result)
+    }
+
+    private func finish(_ result: Result<Response, Error>, cancelTask: Bool = false) {
+        lock.lock()
+        guard !isFinished else {
+            lock.unlock()
+            return
+        }
+        isFinished = true
+        let continuation = self.continuation
+        let task = self.task
+        self.continuation = nil
+        self.task = nil
+        body = Data()
+        lock.unlock()
+        if cancelTask { task?.cancel() }
+        continuation?.resume(with: result)
+    }
+}
+
 struct MailAIInput: Equatable {
     var subject: String
     var sender: String
@@ -143,6 +252,7 @@ final class MailAIService {
     private let configuration: MailAIConfiguration
     private let apiKey: String?
     private let session: URLSession
+    private let ownsSession: Bool
     private let now: () -> Date
 
     init(
@@ -155,7 +265,9 @@ final class MailAIService {
         self.apiKey = apiKey
         if let session {
             self.session = session
+            ownsSession = false
         } else {
+            ownsSession = true
             let sessionConfiguration = URLSessionConfiguration.ephemeral
             sessionConfiguration.timeoutIntervalForRequest = 45
             sessionConfiguration.timeoutIntervalForResource = 60
@@ -169,7 +281,12 @@ final class MailAIService {
         self.now = now
     }
 
+    deinit {
+        if ownsSession { session.invalidateAndCancel() }
+    }
+
     func analyze(_ input: MailAIInput) async throws -> MailAIAnalysis {
+        try Task.checkCancellation()
         let endpoint = try Self.validate(configuration: configuration, apiKey: apiKey)
         let request = try makeRequest(endpoint: endpoint, input: input)
         let output = try await send(request, endpoint: endpoint)
@@ -177,6 +294,7 @@ final class MailAIService {
         do {
             return try decodeAnalysis(from: output, input: input)
         } catch MailAIServiceError.invalidStructuredOutput {
+            try Task.checkCancellation()
             // A complete response can still contain prose, malformed JSON, or values that do not
             // match the schema. Give the same provider one bounded formatting-only retry.
             let repairRequest = try makeRepairRequest(endpoint: endpoint, malformedOutput: output)
@@ -189,13 +307,15 @@ final class MailAIService {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await MailAIResponseReceiver().receive(request, session: session)
+        } catch let error as MailAIServiceError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw MailAIServiceError.requestFailed(error.localizedDescription)
         }
-        guard data.count <= Self.maximumResponseBytes else {
-            throw MailAIServiceError.responseTooLarge
-        }
+        try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else {
             throw MailAIServiceError.requestFailed("接口未返回 HTTP 响应。")
         }

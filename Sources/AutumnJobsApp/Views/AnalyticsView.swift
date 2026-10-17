@@ -77,12 +77,15 @@ struct AnalyticsView: View {
     }
 
     private var resumePerformance: [ResumePerformance] {
-        store.resumeVersions.map { resume in
-            let resumeApplications = applied.filter { $0.resumeVersionID == resume.id }
+        let submittedApplications = applied
+        let interviewedApplicationIDs = interviewedIDs
+        let applicationsByResumeID = Dictionary(grouping: submittedApplications, by: \.resumeVersionID)
+        return store.resumeVersions.map { resume in
+            let resumeApplications = applicationsByResumeID[resume.id] ?? []
             return ResumePerformance(
                 resume: resume,
                 applications: resumeApplications.count,
-                interviews: resumeApplications.filter { interviewedIDs.contains($0.id) }.count,
+                interviews: resumeApplications.filter { interviewedApplicationIDs.contains($0.id) }.count,
                 offers: resumeApplications.filter { store.analysisCategory(for: $0) == .offer }.count
             )
         }
@@ -99,13 +102,7 @@ struct AnalyticsView: View {
     }
 
     private var averageResponseDays: Double? {
-        let durations: [Double] = responded.compactMap { application in
-            guard let appliedAt = application.appliedAt else { return nil }
-            guard let responseDate = store.firstResponseDate(for: application) else { return nil }
-            return max(0, responseDate.timeIntervalSince(appliedAt) / 86_400)
-        }
-        guard !durations.isEmpty else { return nil }
-        return durations.reduce(0, +) / Double(durations.count)
+        store.averageFirstResponseDays
     }
 
     var body: some View {

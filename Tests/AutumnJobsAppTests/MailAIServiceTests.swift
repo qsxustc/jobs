@@ -2,7 +2,11 @@ import XCTest
 @testable import AutumnJobsApp
 
 final class MailAIServiceTests: XCTestCase {
+    private var sessions: [URLSession] = []
+
     override func tearDown() {
+        sessions.forEach { $0.invalidateAndCancel() }
+        sessions.removeAll()
         MockMailAIURLProtocol.handler = nil
         super.tearDown()
     }
@@ -506,7 +510,7 @@ final class MailAIServiceTests: XCTestCase {
             processingState: .pending,
             importedAt: Date(timeIntervalSince1970: 2_000_000_001)
         )
-        let store = MailInboxStore(storageURL: url)
+        let store = MailInboxStore(storageURL: url, credentialStore: MailAICacheTestCredentials())
         XCTAssertEqual(store.ingest([message]), 1)
         let analysis = MailAIAnalysis(
             category: .schedule,
@@ -531,10 +535,10 @@ final class MailAIServiceTests: XCTestCase {
         )
         store.saveAIAnalysis(analysis, for: message.id)
 
-        let reloaded = MailInboxStore(storageURL: url)
+        let reloaded = MailInboxStore(storageURL: url, credentialStore: MailAICacheTestCredentials())
         XCTAssertEqual(reloaded.messages.first?.aiAnalysis, analysis)
         reloaded.clearAIAnalysis(for: message.id)
-        XCTAssertNil(MailInboxStore(storageURL: url).messages.first?.aiAnalysis)
+        XCTAssertNil(MailInboxStore(storageURL: url, credentialStore: MailAICacheTestCredentials()).messages.first?.aiAnalysis)
 
         // Re-save before simulating a version 1 cache that did not contain this field.
         reloaded.saveAIAnalysis(analysis, for: message.id)
@@ -545,7 +549,7 @@ final class MailAIServiceTests: XCTestCase {
         root["messages"] = messages
         root["schemaVersion"] = 1
         try JSONSerialization.data(withJSONObject: root).write(to: url, options: .atomic)
-        let oldCache = MailInboxStore(storageURL: url)
+        let oldCache = MailInboxStore(storageURL: url, credentialStore: MailAICacheTestCredentials())
         XCTAssertEqual(oldCache.messages.count, 1)
         XCTAssertNil(oldCache.messages.first?.aiAnalysis)
     }
@@ -627,7 +631,9 @@ final class MailAIServiceTests: XCTestCase {
     private func mockSession() -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockMailAIURLProtocol.self]
-        return URLSession(configuration: configuration)
+        let session = URLSession(configuration: configuration)
+        sessions.append(session)
+        return session
     }
 
     private func validAnalysisJSON(
@@ -656,6 +662,13 @@ final class MailAIServiceTests: XCTestCase {
         let data = try! JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         return String(decoding: data, as: UTF8.self)
     }
+}
+
+// Cache persistence tests must never read the user's actual mailbox password.
+private final class MailAICacheTestCredentials: MailCredentialStoring {
+    func readPassword() throws -> String? { nil }
+    func savePassword(_ value: String) throws {}
+    func deletePassword() throws {}
 }
 
 private final class InMemoryMailAIKeyStore: MailAIKeyStoring {

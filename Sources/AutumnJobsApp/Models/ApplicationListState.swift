@@ -53,7 +53,8 @@ struct ApplicationListState {
 
     @MainActor
     mutating func reveal(_ application: JobApplication, in store: AppStore) {
-        if !filteredApplications(in: store).contains(where: { $0.id == application.id }) {
+        let isVisible = store.application(id: application.id).map(filterPredicate(in: store)) ?? false
+        if !isVisible {
             clearFilters()
             includeArchived = application.isArchived
         }
@@ -62,28 +63,8 @@ struct ApplicationListState {
 
     @MainActor
     func filteredApplications(in store: AppStore) -> [JobApplication] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return store.applications
-            .filter { includeArchived || !$0.isArchived }
-            .filter { application in
-                switch stageFilter {
-                case .all: return true
-                case .active: return store.isActive(application)
-                case .builtIn(let status): return application.customStageID == nil && application.status == status
-                case .custom(let id): return application.customStageID == id
-                case .category(let category): return store.analysisCategory(for: application) == category
-                }
-            }
-            .filter { application in
-                guard let tagFilter else { return true }
-                return application.tagIDs?.contains(tagFilter) == true
-            }
-            .filter { application in
-                guard !query.isEmpty else { return true }
-                return [store.company(for: application)?.name ?? "", store.project(for: application)?.name ?? "",
-                        application.position, application.location, application.category]
-                    .contains { $0.localizedCaseInsensitiveContains(query) }
-            }
+        store.applications
+            .filter(filterPredicate(in: store))
             .sorted {
                 switch sortOrder {
                 case .priority:
@@ -97,5 +78,50 @@ struct ApplicationListState {
                 if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
                 return $0.id.uuidString < $1.id.uuidString
             }
+    }
+
+    @MainActor
+    private func filterPredicate(in store: AppStore) -> (JobApplication) -> Bool {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Match shared names once per query instead of scanning the related
+        // arrays again for every application. Empty searches need no lookups.
+        let companyIDs: Set<UUID> = query.isEmpty ? [] : Set(store.companies.lazy
+            .filter { $0.name.localizedCaseInsensitiveContains(query) }.map(\.id))
+        let projectIDs: Set<UUID> = query.isEmpty ? [] : Set(store.projects.lazy
+            .filter { $0.name.localizedCaseInsensitiveContains(query) }.map(\.id))
+        let customStagesByID: [UUID: CustomStage]
+        switch stageFilter {
+        case .active, .category:
+            customStagesByID = Dictionary(store.customStages.lazy.map { ($0.id, $0) },
+                                          uniquingKeysWith: { first, _ in first })
+        default:
+            customStagesByID = [:]
+        }
+
+        return { application in
+            guard includeArchived || !application.isArchived else { return false }
+            switch stageFilter {
+            case .all: break
+            case .active:
+                let isActive = application.customStageID.flatMap { customStagesByID[$0] }
+                    .map { !$0.isTerminal } ?? application.status.isActive
+                guard isActive else { return false }
+            case .builtIn(let status):
+                guard application.customStageID == nil && application.status == status else { return false }
+            case .custom(let id):
+                guard application.customStageID == id else { return false }
+            case .category(let category):
+                let effectiveCategory = application.customStageID.flatMap { customStagesByID[$0] }?
+                    .analysisCategory ?? application.status.analysisCategory
+                guard effectiveCategory == category else { return false }
+            }
+            if let tagFilter, application.tagIDs?.contains(tagFilter) != true { return false }
+            guard !query.isEmpty else { return true }
+            return companyIDs.contains(application.companyID)
+                || application.projectID.map(projectIDs.contains) == true
+                || application.position.localizedCaseInsensitiveContains(query)
+                || application.location.localizedCaseInsensitiveContains(query)
+                || application.category.localizedCaseInsensitiveContains(query)
+        }
     }
 }

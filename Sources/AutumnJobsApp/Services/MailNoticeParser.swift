@@ -20,6 +20,26 @@ struct MailNoticeAnalysis: Equatable {
 }
 
 enum MailNoticeParser {
+    static let maximumAnalysisCharacters = 100_000
+
+    /// The parser uses only its own fixed patterns. Bound the shared cache as
+    /// well, so concurrent inbox classification never grows it indefinitely.
+    private final class ExpressionCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var expressions: [String: NSRegularExpression] = [:]
+
+        func expression(for pattern: String) -> NSRegularExpression? {
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = expressions[pattern] { return existing }
+            guard let expression = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
+            if expressions.count < 64 { expressions[pattern] = expression }
+            return expression
+        }
+    }
+
+    private static let expressionCache = ExpressionCache()
+
     private struct ParsedDateTime {
         let start: Date
         let end: Date?
@@ -41,7 +61,10 @@ enum MailNoticeParser {
         receivedAt: Date? = nil,
         calendar inputCalendar: Calendar = .current
     ) -> MailNoticeAnalysis {
-        let text = normalize(rawText)
+        let normalized = normalize(rawText)
+        let prefix = normalized.prefix(maximumAnalysisCharacters + 1)
+        let wasTruncated = prefix.count > maximumAnalysisCharacters
+        let text = String(prefix.prefix(maximumAnalysisCharacters))
         guard !text.isEmpty else { return MailNoticeAnalysis() }
 
         let lines = text
@@ -87,6 +110,7 @@ enum MailNoticeParser {
         confidence = min(100, max(0, confidence))
 
         var warnings: [String] = []
+        if wasTruncated { warnings.append("邮件内容较长，仅识别前 \(maximumAnalysisCharacters) 字，请核对原文中的其余安排。") }
         if type == .other { warnings.append("没有明确识别到面试、笔试或在线测评关键词。") }
         if parsedDate == nil { warnings.append("没有识别到日程时间，请在保存前手动设置。") }
         if parsedDate?.defaultedTime == true { warnings.append("只识别到日期，已暂按当天 09:00 填入，请核对具体时间。") }
@@ -112,8 +136,25 @@ enum MailNoticeParser {
             location: location,
             interviewer: interviewer,
             warnings: warnings,
-            sourceText: text
+            sourceText: normalized
         )
+    }
+
+    /// Explicitly leave the UI actor. Cancelling the view also cancels the
+    /// detached worker, and cancelled results must never be delivered to it.
+    static func analyzeInBackground(_ text: String, receivedAt: Date? = nil) async throws -> MailNoticeAnalysis {
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let analysis = analyze(text, receivedAt: receivedAt)
+            try Task.checkCancellation()
+            return analysis
+        }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
     }
 
     private static func normalize(_ value: String) -> String {
@@ -282,15 +323,11 @@ enum MailNoticeParser {
 
     private static func labeledValue(labels: [String], lines: [String]) -> String {
         for line in lines {
-            for label in labels {
-                let escaped = NSRegularExpression.escapedPattern(for: label)
-                if let value = firstCapture(
-                    "^\\s*\(escaped)\\s*[:：]\\s*(.+?)\\s*$",
-                    in: line
-                ) {
-                    return cleanValue(value)
-                }
-            }
+            guard let colon = line.firstIndex(where: { $0 == ":" || $0 == "：" }) else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard labels.contains(where: { key.caseInsensitiveCompare($0) == .orderedSame }) else { continue }
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty { return cleanValue(value) }
         }
         return ""
     }
@@ -303,7 +340,8 @@ enum MailNoticeParser {
 
     private static func extractMeetingURL(from text: String, lines: [String]) -> String {
         let linkLabels = ["会议链接", "面试链接", "笔试链接", "测评链接", "考试链接", "作答链接", "访问链接", "加入会议", "链接", "网址"]
-        for line in lines where linkLabels.contains(where: { line.localizedCaseInsensitiveContains($0) }) {
+        for line in lines where line.range(of: "http", options: .caseInsensitive) != nil &&
+            linkLabels.contains(where: { line.localizedCaseInsensitiveContains($0) }) {
             if let url = firstCapture(#"(https?://[^\s<>\"'，。；;）)\]]+)"#, in: line) {
                 return url
             }
@@ -356,19 +394,33 @@ enum MailNoticeParser {
         calendar: Calendar
     ) -> ParsedDateTime? {
         var candidates: [DateCandidate] = []
+        let mayContainDates = lines.map {
+            $0.rangeOfCharacter(from: .decimalDigits) != nil ||
+                $0.contains("今天") || $0.contains("明天") || $0.contains("后天")
+        }
+        let scores = lines.indices.map { index -> Int in
+            guard mayContainDates[index] ||
+                    (index > 0 && mayContainDates[index - 1]) ||
+                    (index + 1 < lines.count && mayContainDates[index + 1]) else { return 0 }
+            return dateContextScore(for: lines[index])
+        }
         for (index, line) in lines.enumerated() {
-            let lineScore = dateContextScore(for: line)
-            candidates.append(DateCandidate(text: line, score: lineScore))
-            if index + 1 < lines.count {
+            if Task.isCancelled { return nil }
+            let lineScore = scores[index]
+            if mayContainDates[index] {
+                candidates.append(DateCandidate(text: line, score: lineScore))
+            }
+            if index + 1 < lines.count, mayContainDates[index] || mayContainDates[index + 1] {
                 let next = lines[index + 1]
                 candidates.append(DateCandidate(
                     text: line + "\n" + next,
-                    score: lineScore + dateContextScore(for: next) + 2
+                    score: lineScore + scores[index + 1] + 2
                 ))
             }
         }
 
         for candidate in candidates.sorted(by: { $0.score > $1.score }) {
+            if Task.isCancelled { return nil }
             if let parsed = parseDateTime(candidate.text, now: now, calendar: calendar) { return parsed }
         }
         return nil
@@ -516,14 +568,16 @@ enum MailNoticeParser {
     }
 
     private static func firstMatch(_ pattern: String, in text: String) -> NSTextCheckingResult? {
-        matches(pattern, in: text).first
+        expressionCache.expression(for: pattern)?.firstMatch(
+            in: text, range: NSRange(location: 0, length: (text as NSString).length)
+        )
     }
 
     private static func matches(_ pattern: String, in text: String) -> [NSTextCheckingResult] {
-        guard let expression = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+        guard let expression = expressionCache.expression(for: pattern) else {
             return []
         }
-        return expression.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        return expression.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length))
     }
 
     private static func capture(_ match: NSTextCheckingResult, group: Int, in text: String) -> String? {
