@@ -3,7 +3,7 @@ import Foundation
 enum CSVService {
     static let headers = [
         "公司", "招聘项目", "岗位", "岗位类别", "部门", "工作地点", "JD链接", "投递渠道",
-        "内推人", "投递时间", "当前状态", "自定义状态", "标签", "简历版本", "优先级", "薪资", "Offer薪资", "备注"
+        "内推人", "投递时间", "当前状态", "自定义状态", "标签", "简历版本", "优先级", "薪资", "Offer薪资", "备注", "项目截止时间", "Offer回复截止时间"
     ]
 
     @MainActor
@@ -29,7 +29,9 @@ enum CSVService {
                 application.priority.rawValue,
                 application.salary,
                 application.offerSalary,
-                application.notes
+                application.notes,
+                store.project(for: application)?.deadline.map { formatter.string(from: $0) } ?? "",
+                application.offerDeadline.map { formatter.string(from: $0) } ?? ""
             ])
         }
         let text = rows.map { $0.map(escape).joined(separator: ",") }.joined(separator: "\r\n")
@@ -90,6 +92,8 @@ enum CSVService {
             form.salary = value("薪资")
             form.offerSalary = value("Offer薪资")
             form.notes = value("备注")
+            form.projectDeadline = formatter.date(from: value("项目截止时间"))
+            form.offerDeadline = formatter.date(from: value("Offer回复截止时间"))
             return form
         }
     }

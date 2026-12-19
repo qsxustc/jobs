@@ -27,6 +27,7 @@ private enum ImportFileError: LocalizedError {
 
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
+    @AppStorage("showMenuBar") private var showMenuBar = true
     @State private var localSettings = UserSettings()
     @State private var resultMessage: String?
     @State private var isRequestingNotifications = false
@@ -44,7 +45,7 @@ struct SettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                SectionCard("提醒设置", subtitle: "面试和待办提醒由 macOS 通知中心发送") {
+                SectionCard("提醒设置", subtitle: "日程、待办和截止提醒由 macOS 通知中心发送") {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
                             Label(localSettings.notificationsEnabled ? "系统通知已开启" : "系统通知未开启", systemImage: localSettings.notificationsEnabled ? "bell.badge.fill" : "bell.slash")
@@ -80,10 +81,27 @@ struct SettingsView: View {
                                 .tag(localSettings.defaultReminderMinutes)
                         }
                     }
+                    HStack(spacing: 14) {
+                        Text("网申与 Offer 回复截止提醒")
+                        ForEach([1, 3, 7], id: \.self) { days in
+                            Toggle("提前 \(days) 天", isOn: Binding(
+                                get: { localSettings.deadlineReminderDays.contains(days) },
+                                set: { enabled in
+                                    localSettings.deadlineReminderDays.removeAll { $0 == days }
+                                    if enabled { localSettings.deadlineReminderDays.append(days) }
+                                }
+                            )).toggleStyle(.checkbox)
+                        }
+                    }
                     Button("保存提醒偏好") { saveSettings() }
                 }
 
                 SectionCard("后台节能", subtitle: "关闭所有窗口一段时间后释放应用占用的内存") {
+                    Toggle("在菜单栏显示秋招助手", isOn: $showMenuBar)
+                    if showMenuBar {
+                        Text("关闭主窗口后仍可使用菜单栏。需要持续运行时，请将自动退出设为“不自动退出”。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Picker("自动退出", selection: $localSettings.backgroundIdleMinutes) {
                         Text("不自动退出").tag(0)
                         Text("5 分钟后").tag(5)
@@ -293,7 +311,9 @@ struct SettingsView: View {
         ), presenting: deleteTarget) { target in
             Button("删除", role: .destructive) {
                 switch target {
-                case .stage(let stage): store.deleteCustomStage(id: stage.id)
+                case .stage(let stage):
+                    store.deleteCustomStage(id: stage.id)
+                    Task { await ReminderService.refresh(store: store) }
                 case .tag(let tag): store.deleteTag(id: tag.id)
                 }
                 deleteTarget = nil
@@ -445,6 +465,7 @@ struct SettingsView: View {
                     return try CSVService.decode(data)
                 }.value
                 let result = try store.importApplications(forms)
+                if result.importedCount > 0 { await ReminderService.refresh(store: store) }
                 if result.skippedDuplicateCount > 0 {
                     resultMessage = "成功导入 \(result.importedCount) 条，跳过 \(result.skippedDuplicateCount) 条重复投递。"
                 } else {

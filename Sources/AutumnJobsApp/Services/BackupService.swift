@@ -61,10 +61,8 @@ enum BackupService {
             }
             snapshot.customStages = snapshot.customStages ?? []
         }
-        // Schema v3 adds JobApplication.offerSalary. JobApplication's custom
-        // decoder supplies an empty value for older snapshots, so no record
-        // transformation is needed here; marking the prepared snapshot current
-        // ensures manual restores and subsequent exports use the new schema.
+        // v3 added Offer salary. v4 adds optional deadlines and trash entries.
+        // Older snapshots decode with defaults, then migrate on the next write.
         snapshot.schemaVersion = AppSnapshot.currentSchemaVersion
 
         try validate(snapshot, limits: limits)
@@ -145,15 +143,14 @@ enum BackupService {
         guard count <= limits.maximumBytes else { throw BackupError.fileTooLarge }
     }
 
-    /// Array counts are constant-time; normal saves do not rebuild the indexes
-    /// needed for full relationship validation during imports and startup.
     static func validateRecordCounts(_ snapshot: AppSnapshot, limits: StorageLimits = .standard) throws {
+        let trash = snapshot.deletedApplications ?? []
         try requireCount(snapshot.companies.count, name: "公司", maximum: limits.maximumPrimaryRecords)
         try requireCount(snapshot.projects.count, name: "招聘项目", maximum: limits.maximumPrimaryRecords)
-        try requireCount(snapshot.applications.count, name: "投递", maximum: limits.maximumPrimaryRecords)
-        try requireCount(snapshot.events.count, name: "流程事件", maximum: limits.maximumRelatedRecords)
-        try requireCount(snapshot.todos.count, name: "待办", maximum: limits.maximumRelatedRecords)
-        try requireCount(snapshot.statusHistory.count, name: "状态历史", maximum: limits.maximumRelatedRecords)
+        try requireCount(snapshot.applications.count + trash.count, name: "投递", maximum: limits.maximumPrimaryRecords)
+        try requireCount(snapshot.events.count + trash.reduce(0) { $0 + $1.events.count }, name: "流程事件", maximum: limits.maximumRelatedRecords)
+        try requireCount(snapshot.todos.count + trash.reduce(0) { $0 + $1.todos.count }, name: "待办", maximum: limits.maximumRelatedRecords)
+        try requireCount(snapshot.statusHistory.count + trash.reduce(0) { $0 + $1.history.count }, name: "状态历史", maximum: limits.maximumRelatedRecords)
         try requireCount(snapshot.customStages?.count ?? 0, name: "自定义状态", maximum: limits.maximumPrimaryRecords)
         try requireCount(snapshot.tags?.count ?? 0, name: "标签", maximum: limits.maximumPrimaryRecords)
         try requireCount(snapshot.resumeVersions?.count ?? 0, name: "简历版本", maximum: limits.maximumPrimaryRecords)
@@ -163,17 +160,16 @@ enum BackupService {
         try validateRecordCounts(snapshot, limits: limits)
         try requireUniqueIDs(snapshot.companies, name: "公司")
         try requireUniqueIDs(snapshot.projects, name: "招聘项目")
-        try requireUniqueIDs(snapshot.applications, name: "投递")
-        try requireUniqueIDs(snapshot.events, name: "流程事件")
-        try requireUniqueIDs(snapshot.todos, name: "待办")
-        try requireUniqueIDs(snapshot.statusHistory, name: "状态历史")
+        var applicationIDs = try requireUniqueIDs(snapshot.applications, name: "投递")
+        var eventIDs = try requireUniqueIDs(snapshot.events, name: "流程事件")
+        var todoIDs = try requireUniqueIDs(snapshot.todos, name: "待办")
+        var historyIDs = try requireUniqueIDs(snapshot.statusHistory, name: "状态历史")
         try requireUniqueIDs(snapshot.customStages ?? [], name: "自定义状态")
         try requireUniqueIDs(snapshot.tags ?? [], name: "标签")
         try requireUniqueIDs(snapshot.resumeVersions ?? [], name: "简历版本")
 
         let companyIDs = Set(snapshot.companies.map(\.id))
         let projectByID = Dictionary(uniqueKeysWithValues: snapshot.projects.map { ($0.id, $0) })
-        let applicationIDs = Set(snapshot.applications.map(\.id))
         let stageIDs = Set((snapshot.customStages ?? []).map(\.id))
         let tagIDs = Set((snapshot.tags ?? []).map(\.id))
         let resumeIDs = Set((snapshot.resumeVersions ?? []).map(\.id))
@@ -224,6 +220,26 @@ enum BackupService {
         for history in snapshot.statusHistory where !applicationIDs.contains(history.applicationID) {
             throw BackupError.invalidData("状态历史引用了不存在的投递。")
         }
+        // Check deleted children against each other and live IDs so restoring
+        // any entry cannot create duplicate records or attach unrelated data.
+        for entry in snapshot.deletedApplications ?? [] {
+            guard applicationIDs.insert(entry.id).inserted,
+                  entry.company.id == entry.application.companyID,
+                  entry.project?.id == entry.application.projectID,
+                  entry.project.map({ $0.companyID == entry.company.id }) ?? true,
+                  entry.events.allSatisfy({ event in
+                      event.applicationID == entry.id && eventIDs.insert(event.id).inserted &&
+                      (event.endsAt ?? event.startsAt) >= event.startsAt &&
+                      event.reminderMinutes.allSatisfy(validReminder)
+                  }),
+                  entry.todos.allSatisfy({ todo in
+                      todo.applicationID == entry.id && todoIDs.insert(todo.id).inserted &&
+                      (todo.reminderMinutes.map { todo.dueAt != nil && validReminder($0) } ?? true)
+                  }),
+                  entry.history.allSatisfy({ $0.applicationID == entry.id && historyIDs.insert($0.id).inserted }) else {
+                throw BackupError.invalidData("回收站中有重复或关联无效的记录。")
+            }
+        }
         if (snapshot.resumeVersions ?? []).filter(\.isDefault).count > 1 {
             throw BackupError.invalidData("备份中存在多个默认简历版本。")
         }
@@ -239,10 +255,13 @@ enum BackupService {
         }
     }
 
-    private static func requireUniqueIDs<T: Identifiable>(_ values: [T], name: String) throws where T.ID: Hashable {
-        guard Set(values.map(\.id)).count == values.count else {
+    @discardableResult
+    private static func requireUniqueIDs<T: Identifiable>(_ values: [T], name: String) throws -> Set<T.ID> {
+        let ids = Set(values.lazy.map(\.id))
+        guard ids.count == values.count else {
             throw BackupError.invalidData("\(name)记录中存在重复 ID。")
         }
+        return ids
     }
 }
 

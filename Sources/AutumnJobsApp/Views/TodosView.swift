@@ -1,12 +1,5 @@
 import SwiftUI
 
-enum TodoScope: String, CaseIterable, Identifiable {
-    case open = "未完成"
-    case completed = "已完成"
-    case all = "全部"
-    var id: String { rawValue }
-}
-
 struct TodosView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -16,27 +9,8 @@ struct TodosView: View {
     @State private var editingTodo: TodoItem?
     @State private var pendingDelete: TodoItem?
 
-    private var visibleTodos: [TodoItem] {
-        store.todos
-            .filter { store.application(id: $0.applicationID)?.isArchived != true }
-            .filter { todo in
-                scope == .all || (scope == .completed ? todo.isCompleted : !todo.isCompleted)
-            }
-            .filter { todo in
-                guard !searchText.isEmpty else { return true }
-                let application = store.application(id: todo.applicationID)
-                let company = application.flatMap { store.company(for: $0)?.name } ?? ""
-                return todo.title.localizedCaseInsensitiveContains(searchText)
-                    || company.localizedCaseInsensitiveContains(searchText)
-            }
-            .sorted {
-                if $0.isCompleted != $1.isCompleted { return !$0.isCompleted }
-                if $0.priority != $1.priority { return $0.priority.sortValue > $1.priority.sortValue }
-                return ($0.dueAt ?? .distantFuture) < ($1.dueAt ?? .distantFuture)
-            }
-    }
-
     var body: some View {
+        let visibleTodos = store.visibleTodos(scope: scope, searchText: searchText)
         VStack(spacing: 0) {
             HStack {
                 Picker("范围", selection: $scope) {
@@ -54,7 +28,11 @@ struct TodosView: View {
             .padding(.vertical, 18)
             Divider()
             if visibleTodos.isEmpty {
-                EmptyStateView(icon: "checkmark.circle", title: scope == .completed ? "还没有完成记录" : "没有未完成待办", message: "把简历修改、笔试和面试准备记录下来。")
+                if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    EmptyStateView(icon: "checkmark.circle", title: scope == .completed ? "还没有完成记录" : "没有未完成待办", message: "把简历修改、笔试和面试准备记录下来。")
+                } else {
+                    ContentUnavailableView.search(text: searchText)
+                }
             } else {
                 ScrollView {
                     LazyVStack(spacing: 10) {

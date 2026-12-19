@@ -8,11 +8,17 @@ struct EventEditorView: View {
     @State private var form = EventFormData()
     @State private var hasEndTime = false
     @State private var hasRound = true
+    @State private var pendingTemplate: InterviewReviewTemplate?
     @State private var didLoad = false
 
-    init(applicationID: UUID, event: ProcessEvent? = nil) {
+    init(applicationID: UUID, event: ProcessEvent? = nil, initialDay: Date? = nil) {
         self.applicationID = applicationID
         self.event = event
+        if let initialDay {
+            var draft = EventFormData()
+            draft.startsAt = Calendar.current.date(bySettingHour: 9, minute: 0, second: 0, of: initialDay) ?? initialDay
+            _form = State(initialValue: draft)
+        }
     }
 
     private var canSave: Bool {
@@ -107,8 +113,11 @@ struct EventEditorView: View {
                         Menu {
                             ForEach(InterviewReviewTemplates.all) { template in
                                 Button {
-                                    form.questions = template.questions
-                                    form.review = template.review
+                                    if form.questions.isEmpty && form.review.isEmpty {
+                                        form.apply(template, append: false)
+                                    } else {
+                                        pendingTemplate = template
+                                    }
                                 } label: {
                                     Label(template.name, systemImage: template.icon)
                                 }
@@ -132,6 +141,16 @@ struct EventEditorView: View {
         }
         .frame(width: 640, height: 720)
         .onAppear(perform: loadIfNeeded)
+        .alert("如何套用复盘模板？", isPresented: Binding(
+            get: { pendingTemplate != nil },
+            set: { if !$0 { pendingTemplate = nil } }
+        ), presenting: pendingTemplate) { template in
+            Button("追加到末尾") { form.apply(template, append: true) }
+            Button("替换原内容", role: .destructive) { form.apply(template, append: false) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("面试问题或复盘中已有内容，替换将覆盖这两个字段。")
+        }
         .onChange(of: hasEndTime) { _, enabled in
             if enabled, form.endsAt == nil { form.endsAt = form.startsAt.addingTimeInterval(3_600) }
             if !enabled { form.endsAt = nil }

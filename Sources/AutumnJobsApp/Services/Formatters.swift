@@ -31,12 +31,7 @@ enum AppFormatters {
     }()
 
     static func reminderLeadTime(_ minutes: Int) -> String {
-        if minutes.isMultiple(of: 1_440) {
-            return "\(minutes / 1_440) 天"
-        }
-        if minutes.isMultiple(of: 60) {
-            return "\(minutes / 60) 小时"
-        }
-        return "\(minutes) 分钟"
+        let parts = [(minutes / 1_440, "天"), (minutes % 1_440 / 60, "小时"), (minutes % 60, "分钟")]
+        return parts.filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " ")
     }
 }

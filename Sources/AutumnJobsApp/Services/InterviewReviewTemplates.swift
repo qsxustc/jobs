@@ -87,3 +87,13 @@ enum InterviewReviewTemplates {
         )
     ]
 }
+
+extension EventFormData {
+    mutating func apply(_ template: InterviewReviewTemplate, append: Bool) {
+        func combined(_ current: String, _ addition: String) -> String {
+            append && !current.isEmpty ? current + "\n\n" + addition : addition
+        }
+        questions = combined(questions, template.questions)
+        review = combined(review, template.review)
+    }
+}

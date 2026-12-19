@@ -16,6 +16,7 @@ enum SmartAlertKind: Equatable {
     case staleApplication
     case missingReview
     case projectDeadline
+    case offerDeadline
 }
 
 enum SmartAlertGroup: Int, CaseIterable, Identifiable {
@@ -34,7 +35,7 @@ enum SmartAlertGroup: Int, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .urgent: return "逾期待办与未来 24 小时的日程"
-        case .deadline: return "未来 3 天截止的招聘项目"
+        case .deadline: return "未来 3 天截止的网申和 Offer 回复"
         case .followUp: return "记录跟进，或选择下次提醒时间"
         case .review: return "整理已经结束的面试经验"
         }
@@ -56,19 +57,13 @@ struct SmartAlertItem: Identifiable {
     var group: SmartAlertGroup {
         switch kind {
         case .overdueTodo, .upcomingEvent: return .urgent
-        case .projectDeadline: return .deadline
+        case .projectDeadline, .offerDeadline: return .deadline
         case .staleApplication: return .followUp
         case .missingReview: return .review
         }
     }
 
     var needsAttentionSoon: Bool { group == .urgent || group == .deadline }
-}
-
-private struct SmartAlertApplicationContext {
-    let companyID: UUID
-    let position: String
-    let isArchived: Bool
 }
 
 enum SmartAlertService {
@@ -85,27 +80,7 @@ enum SmartAlertService {
         let nextDay = calendar.date(byAdding: .day, value: 1, to: now) ?? now
         let nextThreeDays = calendar.date(byAdding: .day, value: 3, to: now) ?? now
 
-        var applicationsByID: [UUID: SmartAlertApplicationContext] = [:]
-        applicationsByID.reserveCapacity(store.applications.count)
-        for application in store.applications {
-            applicationsByID[application.id] = SmartAlertApplicationContext(
-                companyID: application.companyID,
-                position: application.position,
-                isArchived: application.isArchived
-            )
-        }
-
-        var companyNamesByID: [UUID: String] = [:]
-        companyNamesByID.reserveCapacity(store.companies.count)
-        for company in store.companies {
-            companyNamesByID[company.id] = company.name
-        }
-
-        for todo in store.todos where !todo.isCompleted {
-            if let applicationID = todo.applicationID,
-               applicationsByID[applicationID]?.isArchived == true {
-                continue
-            }
+        for todo in store.todos where store.isOpen(todo) {
             guard let dueAt = todo.dueAt, dueAt < now else { continue }
             result.append(SmartAlertItem(
                 id: "todo-\(todo.id)",
@@ -120,10 +95,13 @@ enum SmartAlertService {
         }
 
         for event in store.events where event.result != .cancelled {
-            guard let application = applicationsByID[event.applicationID] else { continue }
-            guard !application.isArchived else { continue }
-            let company = companyNamesByID[application.companyID] ?? "未知公司"
-            if event.result.isPending, event.startsAt >= now && event.startsAt <= nextDay {
+            guard let application = store.application(id: event.applicationID), !application.isArchived else { continue }
+            let upcoming = event.result.isPending && event.startsAt >= now && event.startsAt <= nextDay
+            let reviewDue = event.type.isInterview && (event.endsAt ?? event.startsAt) < now &&
+                event.review.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard upcoming || reviewDue else { continue }
+            let company = store.company(for: application)?.name ?? "未知公司"
+            if upcoming {
                 result.append(SmartAlertItem(
                     id: "upcoming-\(event.id)",
                     kind: .upcomingEvent,
@@ -135,9 +113,7 @@ enum SmartAlertService {
                     eventID: event.id
                 ))
             }
-            if event.type.isInterview,
-               event.startsAt < now,
-               event.review.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if reviewDue {
                 result.append(SmartAlertItem(
                     id: "review-\(event.id)",
                     kind: .missingReview,
@@ -151,12 +127,10 @@ enum SmartAlertService {
             }
         }
 
-        var activeProjectIDs = Set<UUID>()
-        var representativeApplicationByProjectID: [UUID: UUID] = [:]
         for application in store.applications where !application.isArchived && store.isActive(application) {
             let followUpDate = followUpDate(for: application, staleDays: store.settings.staleDays)
             if followUpDate <= now {
-                let company = companyNamesByID[application.companyID] ?? "未知公司"
+                let company = store.company(for: application)?.name ?? "未知公司"
                 result.append(SmartAlertItem(
                     id: "stale-\(application.id)",
                     kind: .staleApplication,
@@ -170,27 +144,17 @@ enum SmartAlertService {
                     applicationID: application.id
                 ))
             }
-            if let projectID = application.projectID {
-                activeProjectIDs.insert(projectID)
-                if representativeApplicationByProjectID[projectID] == nil {
-                    representativeApplicationByProjectID[projectID] = application.id
-                }
-            }
         }
 
-        for project in store.projects where project.status == .open {
-            guard activeProjectIDs.contains(project.id) else { continue }
-            guard let deadline = project.deadline, deadline >= now, deadline <= nextThreeDays else { continue }
-            let company = companyNamesByID[project.companyID] ?? "未知公司"
+        for deadline in store.deadlines() where deadline.date >= now && deadline.date <= nextThreeDays {
+            guard let application = store.application(id: deadline.applicationID) else { continue }
+            let company = store.company(for: application)?.name ?? "未知公司"
+            let offer = deadline.kind == .offer
             result.append(SmartAlertItem(
-                id: "project-\(project.id)",
-                kind: .projectDeadline,
-                severity: .warning,
-                title: "招聘项目即将截止",
-                message: "\(company) · \(project.name)",
-                date: deadline,
-                applicationID: representativeApplicationByProjectID[project.id],
-                projectID: project.id
+                id: deadline.id, kind: offer ? .offerDeadline : .projectDeadline, severity: .warning,
+                title: offer ? "Offer 回复即将截止" : "招聘项目即将截止",
+                message: "\(company) · \(deadline.name)", date: deadline.date,
+                applicationID: deadline.applicationID, projectID: deadline.projectID
             ))
         }
 

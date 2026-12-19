@@ -11,6 +11,7 @@ private enum SmartAlertAction {
 
 struct NotificationCenterView: View {
     @EnvironmentObject private var store: AppStore
+    let summary: WorkspaceSummary
     let onOpenApplication: (UUID) -> Void
     @State private var editingEvent: ProcessEvent?
     @State private var editingTodo: TodoItem?
@@ -19,46 +20,44 @@ struct NotificationCenterView: View {
 
     var body: some View {
         ScrollView {
-            TimelineView(.periodic(from: Date(), by: 60)) { context in
-                let alerts = SmartAlertService.items(store: store, now: context.date)
-                VStack(alignment: .leading, spacing: 18) {
-                    HStack {
-                        PageHeading(title: "需要你关注的事项", subtitle: "先处理临近的安排，再从容跟进其他机会。")
+            let alerts = summary.alerts
+            VStack(alignment: .leading, spacing: 18) {
+                HStack {
+                    PageHeading(title: "需要你关注的事项", subtitle: "先处理临近的安排，再从容跟进其他机会。")
+                    Spacer()
+                    Text("\(summary.urgentCount) 项近期 · 共 \(alerts.count) 项")
+                        .font(.headline)
+                        .foregroundStyle(alerts.isEmpty ? Color.secondary : Color.orange)
+                }
+
+                if let feedback {
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                        Text(feedback)
                         Spacer()
-                        Text("\(alerts.filter(\.needsAttentionSoon).count) 项近期 · 共 \(alerts.count) 项")
-                            .font(.headline)
-                            .foregroundStyle(alerts.isEmpty ? Color.secondary : Color.orange)
+                        Button { self.feedback = nil } label: { Image(systemName: "xmark") }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("关闭操作提示")
                     }
+                    .font(.subheadline)
+                    .padding(14)
+                    .background(.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                }
 
-                    if let feedback {
-                        HStack(spacing: 10) {
-                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                            Text(feedback)
-                            Spacer()
-                            Button { self.feedback = nil } label: { Image(systemName: "xmark") }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("关闭操作提示")
-                        }
-                        .font(.subheadline)
-                        .padding(14)
-                        .background(.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-                    }
-
-                    if alerts.isEmpty {
-                        EmptyStateView(icon: "bell.and.waves.left.and.right", title: "目前没有提醒", message: "所有流程、日程和待办都处于正常状态。")
-                    } else {
-                        ForEach(SmartAlertGroup.allCases) { group in
-                            let items = alerts.filter { $0.group == group }
-                            if !items.isEmpty {
-                                alertSection(group, items: items)
-                            }
+                if alerts.isEmpty {
+                    EmptyStateView(icon: "bell.and.waves.left.and.right", title: "目前没有提醒", message: "所有流程、日程和待办都处于正常状态。")
+                } else {
+                    ForEach(SmartAlertGroup.allCases) { group in
+                        let items = alerts.filter { $0.group == group }
+                        if !items.isEmpty {
+                            alertSection(group, items: items)
                         }
                     }
                 }
-                .padding(32)
-                .frame(maxWidth: 900)
-                .frame(maxWidth: .infinity)
             }
+            .padding(32)
+            .frame(maxWidth: 900)
+            .frame(maxWidth: .infinity)
         }
         .background(AppTheme.canvas)
         .navigationTitle("提醒中心")
@@ -141,7 +140,7 @@ struct NotificationCenterView: View {
         switch alert.kind {
         case .overdueTodo:
             break
-        case .staleApplication, .projectDeadline:
+        case .staleApplication, .projectDeadline, .offerDeadline:
             guard let id = alert.applicationID, store.application(id: id) != nil else { return }
             onOpenApplication(id)
         case .upcomingEvent, .missingReview:
@@ -170,6 +169,7 @@ private struct SmartAlertCard: View {
         case .staleApplication: return "arrow.clockwise.circle.fill"
         case .missingReview: return "square.and.pencil"
         case .projectDeadline: return "hourglass.bottomhalf.filled"
+        case .offerDeadline: return "envelope.badge.clock"
         }
     }
 
@@ -179,7 +179,7 @@ private struct SmartAlertCard: View {
         case .upcomingEvent: return "查看日程"
         case .staleApplication: return "去处理"
         case .missingReview: return "补充复盘"
-        case .projectDeadline: return "查看投递"
+        case .projectDeadline, .offerDeadline: return "查看投递"
         }
     }
 

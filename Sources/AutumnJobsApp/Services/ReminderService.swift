@@ -39,13 +39,7 @@ private actor ReminderRefreshGate {
     }
 }
 
-private struct ReminderApplicationContext {
-    let companyName: String
-    let position: String
-    let isArchived: Bool
-}
-
-private struct ReminderCandidate {
+struct ReminderCandidate {
     let fireDate: Date
     let identifier: String
     let title: String
@@ -93,7 +87,7 @@ enum ReminderService {
         let pending = await center.pendingNotificationRequests()
         let identifiers = pending.map(\.identifier).filter { $0.hasPrefix(prefix) }
         center.removePendingNotificationRequests(withIdentifiers: identifiers)
-        store.lastNotificationError = nil
+        if store.lastNotificationError != nil { store.lastNotificationError = nil }
         guard store.settings.notificationsEnabled else {
             return ReminderRefreshResult(scheduledCount: 0, failedCount: 0, deferredCount: 0)
         }
@@ -106,61 +100,7 @@ enum ReminderService {
             return ReminderRefreshResult(scheduledCount: 0, failedCount: 0, deferredCount: 0)
         }
 
-        let now = Date()
-        var companyNamesByID: [UUID: String] = [:]
-        companyNamesByID.reserveCapacity(store.companies.count)
-        for company in store.companies {
-            companyNamesByID[company.id] = company.name
-        }
-
-        var applicationContextsByID: [UUID: ReminderApplicationContext] = [:]
-        applicationContextsByID.reserveCapacity(store.applications.count)
-        for application in store.applications {
-            applicationContextsByID[application.id] = ReminderApplicationContext(
-                companyName: companyNamesByID[application.companyID] ?? "求职事项",
-                position: application.position,
-                isArchived: application.isArchived
-            )
-        }
-
-        var candidates: [ReminderCandidate] = []
-        candidates.reserveCapacity(maximumScheduledRequests)
-        var candidateCount = 0
-        for event in store.events where event.startsAt > now && event.result.isPending {
-            guard let application = applicationContextsByID[event.applicationID],
-                  !application.isArchived else { continue }
-            for minutes in Set(event.reminderMinutes) where minutes > 0 {
-                guard minutes <= AppDataLimits.maximumReminderMinutes else { continue }
-                let fireDate = event.startsAt.addingTimeInterval(-TimeInterval(minutes) * 60)
-                guard fireDate > now else { continue }
-                candidateCount += 1
-                insertIfSooner(ReminderCandidate(
-                    fireDate: fireDate,
-                    identifier: "\(prefix)event.\(event.id.uuidString).\(minutes)",
-                    title: "\(application.companyName) · \(event.title)",
-                    body: "\(application.position)将在\(reminderLabel(minutes))后开始"
-                ), into: &candidates)
-            }
-        }
-
-        for todo in store.todos where !todo.isCompleted {
-            if let applicationID = todo.applicationID,
-               applicationContextsByID[applicationID]?.isArchived == true {
-                continue
-            }
-            guard let dueAt = todo.dueAt, let minutes = todo.reminderMinutes else { continue }
-            guard (1...AppDataLimits.maximumReminderMinutes).contains(minutes) else { continue }
-            let fireDate = dueAt.addingTimeInterval(-TimeInterval(minutes) * 60)
-            guard fireDate > now else { continue }
-            candidateCount += 1
-            insertIfSooner(ReminderCandidate(
-                fireDate: fireDate,
-                identifier: "\(prefix)todo.\(todo.id.uuidString)",
-                title: "待办提醒",
-                body: "\(todo.title)将在\(reminderLabel(minutes))后到期"
-            ), into: &candidates)
-        }
-
+        let (candidates, deferredCount) = plan(store: store, now: Date())
         var scheduledCount = 0
         var failedCount = 0
         var firstError: Error?
@@ -185,7 +125,6 @@ enum ReminderService {
             }
         }
 
-        let deferredCount = max(0, candidateCount - candidates.count)
         if failedCount > 0 {
             store.lastNotificationError = "有 \(failedCount) 条提醒调度失败：\(firstError?.localizedDescription ?? "未知错误")"
         } else if deferredCount > 0 {
@@ -199,6 +138,59 @@ enum ReminderService {
             failedCount: failedCount,
             deferredCount: deferredCount
         )
+    }
+
+    /// Build the queue independently of notification authorization and delivery.
+    @MainActor
+    static func plan(store: AppStore, now: Date) -> (candidates: [ReminderCandidate], deferredCount: Int) {
+        var candidates: [ReminderCandidate] = []
+        candidates.reserveCapacity(maximumScheduledRequests)
+        var candidateCount = 0
+        for event in store.events where event.startsAt > now && event.result.isPending {
+            guard let application = store.application(id: event.applicationID),
+                  !application.isArchived else { continue }
+            for minutes in Set(event.reminderMinutes) where minutes > 0 {
+                guard minutes <= AppDataLimits.maximumReminderMinutes else { continue }
+                let fireDate = event.startsAt.addingTimeInterval(-TimeInterval(minutes) * 60)
+                guard fireDate > now else { continue }
+                candidateCount += 1
+                insertIfSooner(ReminderCandidate(
+                    fireDate: fireDate,
+                    identifier: "\(prefix)event.\(event.id.uuidString).\(minutes)",
+                    title: "\(store.company(for: application)?.name ?? "求职事项") · \(event.title)",
+                    body: "\(application.position)将在\(AppFormatters.reminderLeadTime(minutes))后开始"
+                ), into: &candidates)
+            }
+        }
+
+        for todo in store.todos where store.isOpen(todo) {
+            guard let dueAt = todo.dueAt, let minutes = todo.reminderMinutes else { continue }
+            guard (1...AppDataLimits.maximumReminderMinutes).contains(minutes) else { continue }
+            let fireDate = dueAt.addingTimeInterval(-TimeInterval(minutes) * 60)
+            guard fireDate > now else { continue }
+            candidateCount += 1
+            insertIfSooner(ReminderCandidate(
+                fireDate: fireDate,
+                identifier: "\(prefix)todo.\(todo.id.uuidString)",
+                title: "待办提醒",
+                body: "\(todo.title)将在\(AppFormatters.reminderLeadTime(minutes))后到期"
+            ), into: &candidates)
+        }
+
+        for deadline in store.deadlines() where deadline.date > now {
+            guard let application = store.application(id: deadline.applicationID) else { continue }
+            for reminder in deadline.reminderDates(days: store.settings.deadlineReminderDays, now: now) {
+                candidateCount += 1
+                insertIfSooner(ReminderCandidate(
+                    fireDate: reminder.date,
+                    identifier: "\(prefix)deadline.\(deadline.id).\(reminder.days)",
+                    title: "\(store.company(for: application)?.name ?? "求职事项") · \(deadline.kind.rawValue)",
+                    body: "\(deadline.name) 还剩 \(reminder.days) 天，\(AppFormatters.dateTime.string(from: deadline.date)) 截止"
+                ), into: &candidates)
+            }
+        }
+
+        return (candidates, candidateCount - candidates.count)
     }
 
     static func triggerDateComponents(
@@ -242,12 +234,6 @@ enum ReminderService {
         if candidates.count > maximumScheduledRequests {
             candidates.removeLast()
         }
-    }
-
-    private static func reminderLabel(_ minutes: Int) -> String {
-        if minutes >= 1_440 { return "\(minutes / 1_440)天" }
-        if minutes >= 60 { return "\(minutes / 60)小时" }
-        return "\(minutes)分钟"
     }
 }
 

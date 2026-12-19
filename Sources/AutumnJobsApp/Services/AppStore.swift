@@ -15,23 +15,55 @@ enum AppStoreError: LocalizedError {
     }
 }
 
+private extension Array where Element: Identifiable, Element.ID == UUID {
+    var indicesByID: [UUID: Int] {
+        Dictionary(uniqueKeysWithValues: indices.lazy.map { (self[$0].id, $0) })
+    }
+}
+
 @MainActor
 final class AppStore: ObservableObject {
-    @Published private(set) var companies: [Company] = []
-    @Published private(set) var projects: [RecruitmentProject] = []
-    @Published private(set) var applications: [JobApplication] = []
-    @Published private(set) var events: [ProcessEvent] = []
+    @Published private(set) var companies: [Company] = [] {
+        didSet { companyIndices = nil }
+    }
+    @Published private(set) var projects: [RecruitmentProject] = [] {
+        didSet { projectIndices = nil }
+    }
+    @Published private(set) var applications: [JobApplication] = [] {
+        didSet { applicationIndices = nil }
+    }
+    @Published private(set) var events: [ProcessEvent] = [] {
+        didSet { eventIndices = nil }
+    }
     @Published private(set) var todos: [TodoItem] = []
     @Published private(set) var statusHistory: [StatusHistory] = []
-    @Published private(set) var customStages: [CustomStage] = []
-    @Published private(set) var tags: [JobTag] = []
-    @Published private(set) var resumeVersions: [ResumeVersion] = []
+    @Published private(set) var customStages: [CustomStage] = [] {
+        didSet { stageIndices = nil }
+    }
+    @Published private(set) var tags: [JobTag] = [] {
+        didSet { tagIndices = nil }
+    }
+    @Published private(set) var resumeVersions: [ResumeVersion] = [] {
+        didSet { resumeIndices = nil }
+    }
     @Published private(set) var settings = UserSettings()
     @Published private(set) var localBackups: [LocalBackup] = []
     @Published private(set) var lastSuccessfulBackupAt: Date?
     @Published private(set) var lastBackupError: String?
     @Published var lastSaveError: String?
     @Published var lastNotificationError: String?
+
+    @Published private(set) var deletedApplications: [DeletedApplication] = []
+
+    // Store offsets only. Published collection changes (including restores and
+    // failed-save rollbacks) invalidate the corresponding index before reuse.
+    private var applicationIndices: [UUID: Int]?
+    private var companyIndices: [UUID: Int]?
+    private var projectIndices: [UUID: Int]?
+    private var stageIndices: [UUID: Int]?
+    private var tagIndices: [UUID: Int]?
+    private var resumeIndices: [UUID: Int]?
+    private var eventIndices: [UUID: [Int]]?
 
     private let storageURL: URL
     private let backupDirectoryURL: URL
@@ -75,55 +107,51 @@ final class AppStore: ObservableObject {
     }
 
     var upcomingEvents: [ProcessEvent] {
-        let visibleApplicationIDs = Set(applications.lazy.filter { !$0.isArchived }.map(\.id))
+        let now = Date()
         return events
             .filter { event in
-                event.startsAt >= Date() && event.result.isPending &&
-                visibleApplicationIDs.contains(event.applicationID)
+                event.startsAt >= now && event.result.isPending &&
+                application(id: event.applicationID)?.isArchived == false
             }
             .sorted { $0.startsAt < $1.startsAt }
     }
 
+    func isOpen(_ todo: TodoItem) -> Bool {
+        !todo.isCompleted && application(id: todo.applicationID)?.isArchived != true
+    }
+
     var openTodos: [TodoItem] {
-        let archivedApplicationIDs = Set(applications.lazy.filter(\.isArchived).map(\.id))
-        return todos
-            .filter { todo in
-                !todo.isCompleted &&
-                !(todo.applicationID.map(archivedApplicationIDs.contains) ?? false)
-            }
-            .sorted {
-                switch ($0.dueAt, $1.dueAt) {
-                case let (left?, right?):
-                    if left != right { return left < right }
-                    return $0.priority.sortValue > $1.priority.sortValue
-                case (_?, nil): return true
-                case (nil, _?): return false
-                default: return $0.priority.sortValue > $1.priority.sortValue
-                }
-            }
+        todos.filter(isOpen).sorted(by: TodoItem.dueSooner)
     }
 
     func company(for application: JobApplication) -> Company? {
-        companies.first { $0.id == application.companyID }
+        company(id: application.companyID)
     }
 
     func company(id: UUID) -> Company? {
-        companies.first { $0.id == id }
+        if companyIndices == nil { companyIndices = companies.indicesByID }
+        guard let index = companyIndices?[id] else { return nil }
+        return companies[index]
     }
 
     func customStage(id: UUID?) -> CustomStage? {
         guard let id else { return nil }
-        return customStages.first { $0.id == id }
+        if stageIndices == nil { stageIndices = customStages.indicesByID }
+        guard let index = stageIndices?[id] else { return nil }
+        return customStages[index]
     }
 
     func tags(for application: JobApplication) -> [JobTag] {
-        let ids = Set(application.tagIDs ?? [])
-        return tags.filter { ids.contains($0.id) }
+        guard let ids = application.tagIDs, !ids.isEmpty else { return [] }
+        if tagIndices == nil { tagIndices = tags.indicesByID }
+        return Set(ids).compactMap { tagIndices?[$0] }.sorted().map { tags[$0] }
     }
 
     func resumeVersion(for application: JobApplication) -> ResumeVersion? {
         guard let id = application.resumeVersionID else { return nil }
-        return resumeVersions.first { $0.id == id }
+        if resumeIndices == nil { resumeIndices = resumeVersions.indicesByID }
+        guard let index = resumeIndices?[id] else { return nil }
+        return resumeVersions[index]
     }
 
     func effectiveStatusName(for application: JobApplication) -> String {
@@ -158,16 +186,27 @@ final class AppStore: ObservableObject {
 
     func project(for application: JobApplication) -> RecruitmentProject? {
         guard let projectID = application.projectID else { return nil }
-        return projects.first { $0.id == projectID }
+        if projectIndices == nil { projectIndices = projects.indicesByID }
+        guard let index = projectIndices?[projectID] else { return nil }
+        return projects[index]
     }
 
     func application(id: UUID?) -> JobApplication? {
         guard let id else { return nil }
-        return applications.first { $0.id == id }
+        if applicationIndices == nil { applicationIndices = applications.indicesByID }
+        guard let index = applicationIndices?[id] else { return nil }
+        return applications[index]
+    }
+
+    private func eventOffsets(for applicationID: UUID) -> [Int] {
+        if eventIndices == nil {
+            eventIndices = Dictionary(grouping: events.indices) { events[$0].applicationID }
+        }
+        return eventIndices?[applicationID] ?? []
     }
 
     func events(for applicationID: UUID) -> [ProcessEvent] {
-        events.filter { $0.applicationID == applicationID }.sorted { $0.startsAt < $1.startsAt }
+        eventOffsets(for: applicationID).map { events[$0] }.sorted { $0.startsAt < $1.startsAt }
     }
 
     func duplicateEvent(
@@ -246,12 +285,16 @@ final class AppStore: ObservableObject {
     }
 
     func interviewCount(for applicationID: UUID) -> Int {
-        events.filter { $0.applicationID == applicationID && $0.type.isInterview && $0.result != .cancelled }.count
+        eventOffsets(for: applicationID).lazy.filter { [events] in
+            events[$0].type.isInterview && events[$0].result != .cancelled
+        }.count
     }
 
-    func nextEvent(for applicationID: UUID) -> ProcessEvent? {
-        events
-            .filter { $0.applicationID == applicationID && $0.startsAt >= Date() && $0.result.isPending }
+    func nextEvent(for applicationID: UUID, now: Date = Date()) -> ProcessEvent? {
+        let offsets = eventOffsets(for: applicationID)
+        guard !offsets.isEmpty else { return nil }
+        return offsets.lazy.map { [events] in events[$0] }
+            .filter { $0.startsAt >= now && $0.result.isPending }
             .min { $0.startsAt < $1.startsAt }
     }
 
@@ -287,6 +330,7 @@ final class AppStore: ObservableObject {
             priority: application.priority,
             salary: application.salary,
             offerSalary: application.offerSalary,
+            offerDeadline: application.offerDeadline,
             notes: application.notes
         )
     }
@@ -346,8 +390,10 @@ final class AppStore: ObservableObject {
         fillIfEmpty(&merged.companyNature, from: incoming.companyNature)
         fillIfEmpty(&merged.companyWebsite, from: incoming.companyWebsite)
         fillIfEmpty(&merged.recruitmentURL, from: incoming.recruitmentURL)
+        if merged.projectName.isEmpty || merged.projectName.caseInsensitiveCompare(incoming.projectName) == .orderedSame {
+            fillIfEmpty(&merged.projectType, from: incoming.projectType)
+        }
         fillIfEmpty(&merged.projectName, from: incoming.projectName)
-        if merged.projectName.isEmpty { fillIfEmpty(&merged.projectType, from: incoming.projectType) }
         fillIfEmpty(&merged.projectURL, from: incoming.projectURL)
         if merged.projectDeadline == nil { merged.projectDeadline = incoming.projectDeadline }
         fillIfEmpty(&merged.category, from: incoming.category)
@@ -358,6 +404,7 @@ final class AppStore: ObservableObject {
         merged.requirements = mergedText(existing: merged.requirements, incoming: incoming.requirements, sectionName: "新增岗位要求")
         fillIfEmpty(&merged.salary, from: incoming.salary)
         fillIfEmpty(&merged.offerSalary, from: incoming.offerSalary)
+        if merged.offerDeadline == nil { merged.offerDeadline = incoming.offerDeadline }
         fillIfEmpty(&merged.notes, from: incoming.notes)
         return saveApplication(id: id, data: merged)
     }
@@ -486,10 +533,12 @@ final class AppStore: ObservableObject {
             let isEditingSelectedCompany = originalApplication?.companyID == companies[index].id ||
                 data.selectedCompanyID == companies[index].id
             if updateSharedMetadata, isEditingSelectedCompany {
-                companies[index].industry = data.companyIndustry
-                companies[index].nature = data.companyNature
-                companies[index].website = data.companyWebsite
-                companies[index].recruitmentURL = data.recruitmentURL
+                var updated = companies[index]
+                updated.industry = data.companyIndustry
+                updated.nature = data.companyNature
+                updated.website = data.companyWebsite
+                updated.recruitmentURL = data.recruitmentURL
+                if companies[index] != updated { companies[index] = updated }
             }
             companyID = companies[index].id
         } else {
@@ -513,9 +562,11 @@ final class AppStore: ObservableObject {
                 let isEditingSelectedProject = originalApplication?.projectID == projects[index].id ||
                     data.selectedProjectID == projects[index].id
                 if updateSharedMetadata, isEditingSelectedProject {
-                    projects[index].type = data.projectType
-                    projects[index].url = data.projectURL
-                    projects[index].deadline = data.projectDeadline
+                    var updated = projects[index]
+                    updated.type = data.projectType
+                    updated.url = data.projectURL
+                    updated.deadline = data.projectDeadline
+                    if projects[index] != updated { projects[index] = updated }
                 }
                 projectID = projects[index].id
             } else {
@@ -537,27 +588,16 @@ final class AppStore: ObservableObject {
             let previousStatus = applications[index].status
             let previousCustomStageID = applications[index].customStageID
             let previousCustomName = customStage(id: previousCustomStageID)?.name
-            applications[index].companyID = companyID
-            applications[index].projectID = projectID
-            applications[index].position = data.position.trimmingCharacters(in: .whitespacesAndNewlines)
-            applications[index].category = data.category
-            applications[index].department = data.department
-            applications[index].location = data.location
-            applications[index].jdURL = data.jdURL
-            applications[index].jdText = data.jdText.nilIfBlank
-            applications[index].requirements = data.requirements.nilIfBlank
-            applications[index].channel = data.channel
-            applications[index].referrer = data.referrer
-            applications[index].appliedAt = data.appliedAt
-            applications[index].status = data.status
-            applications[index].customStageID = validCustomStageID
-            applications[index].tagIDs = validTagIDs
-            applications[index].resumeVersionID = validResumeVersionID
-            applications[index].priority = data.priority
-            applications[index].salary = data.salary
-            applications[index].offerSalary = data.offerSalary
-            applications[index].notes = data.notes
-            applications[index].updatedAt = now
+            var updated = makeApplication(
+                companyID: companyID, projectID: projectID, data: data,
+                customStageID: validCustomStageID, tagIDs: validTagIDs, resumeVersionID: validResumeVersionID,
+                now: now
+            )
+            updated.id = id
+            updated.createdAt = applications[index].createdAt
+            updated.isArchived = applications[index].isArchived
+            updated.followUpReminderAt = applications[index].followUpReminderAt
+            applications[index] = updated
             applicationID = id
             if previousStatus != data.status || previousCustomStageID != validCustomStageID {
                 statusHistory.append(StatusHistory(
@@ -598,8 +638,18 @@ final class AppStore: ObservableObject {
             channel: data.channel, referrer: data.referrer, appliedAt: data.appliedAt, status: data.status,
             customStageID: customStageID, tagIDs: tagIDs, resumeVersionID: resumeVersionID,
             priority: data.priority, salary: data.salary, offerSalary: data.offerSalary,
-            notes: data.notes, updatedAt: now
+            offerDeadline: data.offerDeadline, notes: data.notes, updatedAt: now
         )
+    }
+
+    func updatePriority(applicationID: UUID, to priority: Priority) {
+        guard let index = applications.firstIndex(where: { $0.id == applicationID }),
+              applications[index].priority != priority else { return }
+        var updated = applications[index]
+        updated.priority = priority
+        updated.updatedAt = Date()
+        applications[index] = updated
+        _ = persist()
     }
 
     func updateStatus(applicationID: UUID, to status: ApplicationStatus) {
@@ -607,9 +657,11 @@ final class AppStore: ObservableObject {
         let oldStatus = applications[index].status
         let previousCustomName = customStage(id: applications[index].customStageID)?.name
         guard oldStatus != status || applications[index].customStageID != nil else { return }
-        applications[index].status = status
-        applications[index].customStageID = nil
-        applications[index].updatedAt = Date()
+        var updated = applications[index]
+        updated.status = status
+        updated.customStageID = nil
+        updated.updatedAt = Date()
+        applications[index] = updated
         statusHistory.append(StatusHistory(
             applicationID: applicationID,
             fromStatus: oldStatus,
@@ -625,8 +677,10 @@ final class AppStore: ObservableObject {
         let previousStatus = applications[index].status
         let previousCustomName = customStage(id: applications[index].customStageID)?.name
         guard applications[index].customStageID != customStageID else { return }
-        applications[index].customStageID = customStageID
-        applications[index].updatedAt = Date()
+        var updated = applications[index]
+        updated.customStageID = customStageID
+        updated.updatedAt = Date()
+        applications[index] = updated
         statusHistory.append(StatusHistory(
             applicationID: applicationID,
             fromStatus: previousStatus,
@@ -638,6 +692,13 @@ final class AppStore: ObservableObject {
     }
 
     func deleteApplication(id: UUID) {
+        guard let item = application(id: id), let company = company(for: item) else { return }
+        deletedApplications.insert(DeletedApplication(
+            deletedAt: Date(), application: item, company: company, project: project(for: item),
+            events: events.filter { $0.applicationID == id },
+            todos: todos.filter { $0.applicationID == id },
+            history: statusHistory.filter { $0.applicationID == id }
+        ), at: 0)
         applications.removeAll { $0.id == id }
         events.removeAll { $0.applicationID == id }
         todos.removeAll { $0.applicationID == id }
@@ -646,17 +707,64 @@ final class AppStore: ObservableObject {
         _ = persist()
     }
 
+    @discardableResult
+    func restoreApplication(id: UUID) -> Bool {
+        guard let index = deletedApplications.firstIndex(where: { $0.id == id }),
+              application(id: id) == nil else { return false }
+        let entry = deletedApplications[index]
+        var restored = entry.application
+        // A company or project may have been recreated while this record was
+        // in the trash. Keep the current shared metadata in that case.
+        let currentCompany = company(id: entry.company.id) ?? companies.first {
+            $0.name.caseInsensitiveCompare(entry.company.name) == .orderedSame
+        }
+        restored.companyID = currentCompany?.id ?? entry.company.id
+        if var project = entry.project {
+            if let current = projects.first(where: {
+                $0.companyID == restored.companyID &&
+                ($0.id == project.id || $0.name.caseInsensitiveCompare(project.name) == .orderedSame)
+            }) {
+                restored.projectID = current.id
+            } else {
+                if projects.contains(where: { $0.id == project.id }) { project.id = UUID() }
+                project.companyID = restored.companyID
+                restored.projectID = project.id
+                projects.append(project)
+            }
+        }
+        if currentCompany == nil { companies.append(entry.company) }
+        if customStage(id: restored.customStageID) == nil { restored.customStageID = nil }
+        if resumeVersion(for: restored) == nil { restored.resumeVersionID = nil }
+        if restored.tagIDs != nil { restored.tagIDs = tags(for: restored).map(\.id) }
+        applications.append(restored)
+        events.append(contentsOf: entry.events)
+        todos.append(contentsOf: entry.todos)
+        statusHistory.append(contentsOf: entry.history)
+        deletedApplications.remove(at: index)
+        return persist()
+    }
+
+    func permanentlyDeleteApplication(id: UUID) {
+        guard let index = deletedApplications.firstIndex(where: { $0.id == id }) else { return }
+        deletedApplications.remove(at: index)
+        _ = persist()
+    }
+
     func archiveApplication(id: UUID) {
         guard let index = applications.firstIndex(where: { $0.id == id }) else { return }
-        applications[index].isArchived.toggle()
-        applications[index].updatedAt = Date()
+        var updated = applications[index]
+        updated.isArchived.toggle()
+        updated.updatedAt = Date()
+        applications[index] = updated
         _ = persist()
     }
 
     func touchApplication(id: UUID, now: Date = Date()) {
         guard let index = applications.firstIndex(where: { $0.id == id }) else { return }
-        applications[index].updatedAt = now
-        applications[index].followUpReminderAt = nil
+        var updated = applications[index]
+        updated.updatedAt = now
+        updated.followUpReminderAt = nil
+        applications[index] = updated
         _ = persist()
     }
 
@@ -682,22 +790,24 @@ final class AppStore: ObservableObject {
         })).sorted(by: >)
         let eventID: UUID
         if let id, let index = events.firstIndex(where: { $0.id == id }) {
-            events[index].applicationID = applicationID
-            events[index].type = data.type
-            events[index].title = normalizedTitle
-            events[index].round = data.type.isInterview ? data.round : nil
-            events[index].startsAt = data.startsAt
-            events[index].endsAt = normalizedEnd
-            events[index].format = data.format
-            events[index].meetingURL = data.meetingURL
-            events[index].location = data.location
-            events[index].interviewer = data.interviewer
-            events[index].result = data.result
-            events[index].questions = data.questions
-            events[index].review = data.review
-            events[index].notes = data.notes
-            events[index].reminderMinutes = normalizedReminders
-            events[index].updatedAt = Date()
+            var updated = events[index]
+            updated.applicationID = applicationID
+            updated.type = data.type
+            updated.title = normalizedTitle
+            updated.round = data.type.isInterview ? data.round : nil
+            updated.startsAt = data.startsAt
+            updated.endsAt = normalizedEnd
+            updated.format = data.format
+            updated.meetingURL = data.meetingURL
+            updated.location = data.location
+            updated.interviewer = data.interviewer
+            updated.result = data.result
+            updated.questions = data.questions
+            updated.review = data.review
+            updated.notes = data.notes
+            updated.reminderMinutes = normalizedReminders
+            updated.updatedAt = Date()
+            events[index] = updated
             eventID = id
         } else {
             let event = ProcessEvent(
@@ -726,8 +836,10 @@ final class AppStore: ObservableObject {
            applications[appIndex].status.isActive,
            applications[appIndex].status.sortOrder < ApplicationStatus.interviewing.sortOrder {
             let old = applications[appIndex].status
-            applications[appIndex].status = .interviewing
-            applications[appIndex].updatedAt = Date()
+            var updated = applications[appIndex]
+            updated.status = .interviewing
+            updated.updatedAt = Date()
+            applications[appIndex] = updated
             statusHistory.append(StatusHistory(applicationID: applicationID, fromStatus: old, toStatus: .interviewing, note: "添加面试安排"))
         }
         guard persist() else { return nil }
@@ -766,12 +878,14 @@ final class AppStore: ObservableObject {
             (1...AppDataLimits.maximumReminderMinutes).contains($0) ? $0 : nil
         }
         if let id, let index = todos.firstIndex(where: { $0.id == id }) {
-            todos[index].applicationID = validApplicationID
-            todos[index].title = normalizedTitle
-            todos[index].dueAt = data.dueAt
-            todos[index].priority = data.priority
-            todos[index].notes = data.notes
-            todos[index].reminderMinutes = validReminder
+            var updated = todos[index]
+            updated.applicationID = validApplicationID
+            updated.title = normalizedTitle
+            updated.dueAt = data.dueAt
+            updated.priority = data.priority
+            updated.notes = data.notes
+            updated.reminderMinutes = validReminder
+            todos[index] = updated
             _ = persist()
             return id
         }
@@ -801,8 +915,10 @@ final class AppStore: ObservableObject {
 
     func toggleTodo(id: UUID) {
         guard let index = todos.firstIndex(where: { $0.id == id }) else { return }
-        todos[index].isCompleted.toggle()
-        todos[index].completedAt = todos[index].isCompleted ? Date() : nil
+        var updated = todos[index]
+        updated.isCompleted.toggle()
+        updated.completedAt = updated.isCompleted ? Date() : nil
+        todos[index] = updated
         _ = persist()
     }
 
@@ -848,10 +964,12 @@ final class AppStore: ObservableObject {
 
     func deleteCustomStage(id: UUID) {
         customStages.removeAll { $0.id == id }
-        for index in applications.indices where applications[index].customStageID == id {
-            applications[index].customStageID = nil
-            applications[index].updatedAt = Date()
+        var updated = applications
+        for index in updated.indices where updated[index].customStageID == id {
+            updated[index].customStageID = nil
+            updated[index].updatedAt = Date()
         }
+        applications = updated
         _ = persist()
     }
 
@@ -864,9 +982,11 @@ final class AppStore: ObservableObject {
 
     func deleteTag(id: UUID) {
         tags.removeAll { $0.id == id }
-        for index in applications.indices {
-            applications[index].tagIDs?.removeAll { $0 == id }
+        var updated = applications
+        for index in updated.indices {
+            updated[index].tagIDs?.removeAll { $0 == id }
         }
+        applications = updated
         _ = persist()
     }
 
@@ -903,9 +1023,11 @@ final class AppStore: ObservableObject {
 
     func deleteResumeVersion(id: UUID) {
         resumeVersions.removeAll { $0.id == id }
-        for index in applications.indices where applications[index].resumeVersionID == id {
-            applications[index].resumeVersionID = nil
+        var updated = applications
+        for index in updated.indices where updated[index].resumeVersionID == id {
+            updated[index].resumeVersionID = nil
         }
+        applications = updated
         _ = persist()
     }
 
@@ -932,7 +1054,8 @@ final class AppStore: ObservableObject {
             settings: settings,
             customStages: customStages,
             tags: tags,
-            resumeVersions: resumeVersions
+            resumeVersions: resumeVersions,
+            deletedApplications: deletedApplications.isEmpty ? nil : deletedApplications
         )
     }
 
@@ -1020,10 +1143,12 @@ final class AppStore: ObservableObject {
         customStages = snapshot.customStages ?? []
         tags = snapshot.tags ?? []
         resumeVersions = snapshot.resumeVersions ?? []
+        deletedApplications = snapshot.deletedApplications ?? []
     }
 
     private func sanitizedSettings(_ value: UserSettings) -> UserSettings {
         var result = value
+        result.deadlineReminderDays = [1, 3, 7].filter(value.deadlineReminderDays.contains)
         result.staleDays = min(max(result.staleDays, 1), 365)
         result.defaultReminderMinutes = min(
             max(result.defaultReminderMinutes, 0),
@@ -1145,10 +1270,14 @@ final class AppStore: ObservableObject {
 
     private func removeOrphanedCompaniesAndProjects() {
         let referencedProjectIDs = Set(applications.compactMap(\.projectID))
-        projects.removeAll { !referencedProjectIDs.contains($0.id) }
+        if referencedProjectIDs.count < projects.count {
+            projects.removeAll { !referencedProjectIDs.contains($0.id) }
+        }
 
         let referencedCompanyIDs = Set(applications.map(\.companyID))
-        companies.removeAll { !referencedCompanyIDs.contains($0.id) }
+        if referencedCompanyIDs.count < companies.count {
+            companies.removeAll { !referencedCompanyIDs.contains($0.id) }
+        }
     }
 
     private func normalizedImportText(_ value: String) -> String {
@@ -1290,5 +1419,12 @@ final class AppStore: ObservableObject {
 private extension String {
     var nilIfBlank: String? {
         trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : self
+    }
+}
+
+extension TodoItem {
+    static func dueSooner(_ lhs: TodoItem, _ rhs: TodoItem) -> Bool {
+        if lhs.dueAt != rhs.dueAt { return (lhs.dueAt ?? .distantFuture) < (rhs.dueAt ?? .distantFuture) }
+        return lhs.priority.sortValue > rhs.priority.sortValue
     }
 }

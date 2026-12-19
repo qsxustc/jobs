@@ -10,6 +10,7 @@ enum AppSection: String, CaseIterable, Identifiable {
     case mailRecognition = "邮件中心"
     case resumes = "简历版本"
     case analytics = "数据分析"
+    case trash = "回收站"
     case settings = "设置"
 
     var id: String { rawValue }
@@ -25,6 +26,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .mailRecognition: return "envelope.open"
         case .resumes: return "doc.text"
         case .analytics: return "chart.xyaxis.line"
+        case .trash: return "trash"
         case .settings: return "gearshape"
         }
     }
@@ -34,19 +36,19 @@ struct RootView: View {
     @EnvironmentObject private var store: AppStore
     @EnvironmentObject private var mailInbox: MailInboxStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let summary: WorkspaceSummary
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var selection: AppSection? = .dashboard
     @State private var applicationListState = ApplicationListState()
     @State private var scheduleScope: ScheduleScope = .upcoming
-    @State private var showingNewApplication = false
-
-    private var alertCount: Int {
-        SmartAlertService.items(store: store).filter(\.needsAttentionSoon).count
-    }
+    @EnvironmentObject private var router: WorkspaceRouter
+    @State private var showingSearch = false
+    @State private var searchSelection: WorkspaceAction?
+    @State private var editor: WorkspaceAction?
 
     private func badgeCount(for section: AppSection) -> Int {
         switch section {
-        case .notifications: return alertCount
+        case .notifications: return summary.urgentCount
         case .mailRecognition: return mailInbox.pendingMessages.count
         default: return 0
         }
@@ -60,7 +62,7 @@ struct RootView: View {
                     VStack(alignment: .leading, spacing: 24) {
                         sidebarGroup("工作台", sections: [.dashboard, .applications, .board])
                         sidebarGroup("日常安排", sections: [.schedule, .todos, .notifications, .mailRecognition])
-                        sidebarGroup("资料与洞察", sections: [.resumes, .analytics])
+                        sidebarGroup("资料与洞察", sections: [.resumes, .analytics, .trash])
                     }
                     .padding(.horizontal, 12)
                     .padding(.top, 8)
@@ -91,11 +93,42 @@ struct RootView: View {
         // Let the split columns paint through the title bar so its background
         // does not introduce a second, slightly offset sidebar edge.
         .toolbarBackground(.hidden, for: .windowToolbar)
-        .sheet(isPresented: $showingNewApplication) {
-            ApplicationEditorView()
+        .sheet(isPresented: $showingSearch, onDismiss: {
+            if let action = searchSelection {
+                searchSelection = nil
+                perform(action)
+            }
+        }) {
+            QuickSearchView { action in
+                searchSelection = action
+                showingSearch = false
+            }
+        }
+        .sheet(item: $editor) { action in
+            switch action {
+            case .newApplication: ApplicationEditorView()
+            case .newTodo: TodoEditorView()
+            case .event(let id):
+                if let event = store.events.first(where: { $0.id == id }) {
+                    EventEditorView(applicationID: event.applicationID, event: event)
+                }
+            case .todo(let id):
+                if let todo = store.todos.first(where: { $0.id == id }) { TodoEditorView(todo: todo) }
+            default: EmptyView()
+            }
+        }
+        .onChange(of: router.pending, initial: true) { _, action in
+            guard let action else { return }
+            router.pending = nil
+            if showingSearch {
+                searchSelection = action
+                showingSearch = false
+            } else {
+                perform(action)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .newApplication)) { _ in
-            showingNewApplication = true
+            editor = .newApplication
         }
         .alert("数据保存异常", isPresented: Binding(
             get: { store.lastSaveError != nil },
@@ -115,6 +148,22 @@ struct RootView: View {
         }
     }
 
+    private func perform(_ action: WorkspaceAction) {
+        switch action {
+        case .search: showingSearch = true
+        case .application(let id):
+            openApplication(id)
+        case .week:
+            scheduleScope = .week
+            selection = .schedule
+        case .section(let section):
+            if section == .schedule { scheduleScope = .upcoming }
+            selection = section
+        case .newApplication, .newTodo, .event, .todo:
+            editor = action
+        }
+    }
+
     private var sidebarBrand: some View {
         HStack(spacing: 11) {
             Image(systemName: "square.stack.3d.up.fill")
@@ -130,6 +179,12 @@ struct RootView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
+            Button { showingSearch = true } label: {
+                Image(systemName: "magnifyingglass")
+            }
+            .buttonStyle(.plain)
+            .help("全局搜索 ⌘K")
+            .accessibilityLabel("全局搜索")
         }
         .padding(.horizontal, 20)
         .padding(.top, 22)
@@ -164,6 +219,7 @@ struct RootView: View {
     private var detailView: some View {
         switch selection ?? .dashboard {
         case .dashboard: DashboardView(
+            summary: summary,
             selection: $selection,
             onOpenApplications: openApplications,
             onOpenApplication: openApplication,
@@ -172,11 +228,11 @@ struct RootView: View {
                 selection = .schedule
             }
         )
-        case .applications: ApplicationsView(state: $applicationListState)
-        case .board: KanbanView()
-        case .schedule: ScheduleView(scope: $scheduleScope)
+        case .applications: ApplicationsView(state: $applicationListState, now: summary.now)
+        case .board: KanbanView(now: summary.now)
+        case .schedule: ScheduleView(scope: $scheduleScope, now: summary.now, onOpenApplication: openApplication)
         case .todos: TodosView()
-        case .notifications: NotificationCenterView(onOpenApplication: openApplication)
+        case .notifications: NotificationCenterView(summary: summary, onOpenApplication: openApplication)
         case .mailRecognition:
             MailCenterView {
                 withAnimation(reduceMotion ? nil : AppMotion.standard) {
@@ -184,7 +240,8 @@ struct RootView: View {
                 }
             }
         case .resumes: ResumeVersionsView()
-        case .analytics: AnalyticsView()
+        case .analytics: AnalyticsView(summary: summary)
+        case .trash: TrashView(onOpenApplication: openApplication)
         case .settings: SettingsView()
         }
     }
@@ -209,7 +266,7 @@ struct RootView: View {
                     Label("进行中", systemImage: "circle.lefthalf.filled")
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text("\(store.activeApplications.filter { store.isActive($0) }.count)")
+                    Text("\(summary.activeCount)")
                         .fontWeight(.semibold)
                         .contentTransition(.numericText())
                 }
@@ -224,7 +281,7 @@ struct RootView: View {
                     Label("未完成待办", systemImage: "checkmark.circle")
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text("\(store.openTodos.count)")
+                    Text("\(summary.openTodoCount)")
                         .fontWeight(.semibold)
                         .contentTransition(.numericText())
                 }
@@ -238,8 +295,8 @@ struct RootView: View {
         .background(AppTheme.inset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .padding(.horizontal, 16)
         .padding(.bottom, 16)
-        .animation(reduceMotion ? nil : AppMotion.standard, value: store.activeApplications.count)
-        .animation(reduceMotion ? nil : AppMotion.standard, value: store.openTodos.count)
+        .animation(reduceMotion ? nil : AppMotion.standard, value: summary.activeCount)
+        .animation(reduceMotion ? nil : AppMotion.standard, value: summary.openTodoCount)
     }
 }
 

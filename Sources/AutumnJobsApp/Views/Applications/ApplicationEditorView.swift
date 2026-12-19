@@ -185,6 +185,18 @@ struct ApplicationEditorView: View {
             }
             TextField("岗位薪资范围", text: $form.salary)
             TextField("Offer 薪资", text: $form.offerSalary)
+            Toggle("设置 Offer 回复截止时间", isOn: Binding(
+                get: { form.offerDeadline != nil },
+                set: { enabled in
+                    form.offerDeadline = enabled ? Calendar.current.date(byAdding: .day, value: 7, to: Date()) : nil
+                }
+            ))
+            if let deadline = form.offerDeadline {
+                DatePicker("回复截止时间", selection: Binding(
+                    get: { form.offerDeadline ?? deadline },
+                    set: { form.offerDeadline = $0 }
+                ))
+            }
         }
         Section("标签与简历") {
             if store.tags.isEmpty {

@@ -12,8 +12,6 @@ struct ApplicationDetailView: View {
 
     private var company: Company? { store.company(for: application) }
     private var project: RecruitmentProject? { store.project(for: application) }
-    private var applicationEvents: [ProcessEvent] { store.events(for: application.id) }
-    private var applicationTodos: [TodoItem] { store.todos(for: application.id) }
 
     var body: some View {
         ScrollView {
@@ -70,6 +68,7 @@ struct ApplicationDetailView: View {
                             ForEach(ApplicationStatus.allCases) { status in
                                 Button {
                                     store.updateStatus(applicationID: application.id, to: status)
+                                    Task { await ReminderService.refresh(store: store) }
                                 } label: {
                                     if status == application.status && application.customStageID == nil {
                                         Label(status.rawValue, systemImage: "checkmark")
@@ -84,6 +83,7 @@ struct ApplicationDetailView: View {
                                 ForEach(store.customStages.sorted { $0.order < $1.order }) { stage in
                                     Button {
                                         store.updateCustomStage(applicationID: application.id, customStageID: stage.id)
+                                        Task { await ReminderService.refresh(store: store) }
                                     } label: {
                                         if application.customStageID == stage.id {
                                             Label(stage.name, systemImage: "checkmark")
@@ -99,8 +99,9 @@ struct ApplicationDetailView: View {
                     }
                     .menuStyle(.borderlessButton)
                     PriorityPill(priority: application.priority)
-                    if store.interviewCount(for: application.id) > 0 {
-                        Text("已记录 \(store.interviewCount(for: application.id)) 轮面试")
+                    let interviewCount = store.interviewCount(for: application.id)
+                    if interviewCount > 0 {
+                        Text("已记录 \(interviewCount) 轮面试")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -127,6 +128,12 @@ struct ApplicationDetailView: View {
                     application.offerSalary.isEmpty ? "未填写" : application.offerSalary,
                     emphasized: !application.offerSalary.isEmpty
                 )
+                if let deadline = project?.deadline {
+                    infoItem("网申截止时间", AppFormatters.fullDate.string(from: deadline))
+                }
+                if let deadline = application.offerDeadline {
+                    infoItem("Offer 回复截止时间", AppFormatters.fullDate.string(from: deadline))
+                }
                 infoItem("最近更新", AppFormatters.fullDate.string(from: application.updatedAt))
             }
             let applicationTags = store.tags(for: application)
@@ -164,6 +171,7 @@ struct ApplicationDetailView: View {
                 }
             }
             Divider()
+            let applicationEvents = store.events(for: application.id)
             if applicationEvents.isEmpty {
                 EmptyStateView(icon: "person.crop.rectangle.stack", title: "尚未记录流程", message: "添加测评、笔试或面试安排。")
             } else {
@@ -194,6 +202,7 @@ struct ApplicationDetailView: View {
                     Label("添加待办", systemImage: "plus")
                 }
             }
+            let applicationTodos = store.todos(for: application.id)
             if applicationTodos.isEmpty {
                 EmptyStateView(icon: "checklist", title: "没有关联待办", message: "把简历修改、面试准备等工作拆成待办。")
             } else {

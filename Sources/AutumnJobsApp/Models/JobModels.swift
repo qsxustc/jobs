@@ -223,6 +223,7 @@ struct JobApplication: Identifiable, Codable, Hashable {
     var priority: Priority = .medium
     var salary: String = ""
     var offerSalary: String = ""
+    var offerDeadline: Date?
     var notes: String = ""
     var createdAt: Date = Date()
     var updatedAt: Date = Date()
@@ -251,6 +252,7 @@ struct JobApplication: Identifiable, Codable, Hashable {
         priority: Priority = .medium,
         salary: String = "",
         offerSalary: String = "",
+        offerDeadline: Date? = nil,
         notes: String = "",
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
@@ -277,6 +279,7 @@ struct JobApplication: Identifiable, Codable, Hashable {
         self.priority = priority
         self.salary = salary
         self.offerSalary = offerSalary
+        self.offerDeadline = offerDeadline
         self.notes = notes
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -287,7 +290,7 @@ struct JobApplication: Identifiable, Codable, Hashable {
     private enum CodingKeys: String, CodingKey {
         case id, companyID, projectID, position, category, department, location
         case jdURL, jdText, requirements, channel, referrer, appliedAt, status
-        case customStageID, tagIDs, resumeVersionID, priority, salary, offerSalary
+        case customStageID, tagIDs, resumeVersionID, priority, salary, offerSalary, offerDeadline
         case notes, createdAt, updatedAt, isArchived, followUpReminderAt
     }
 
@@ -312,6 +315,7 @@ struct JobApplication: Identifiable, Codable, Hashable {
         resumeVersionID = try values.decodeIfPresent(UUID.self, forKey: .resumeVersionID)
         priority = try values.decode(Priority.self, forKey: .priority)
         salary = try values.decode(String.self, forKey: .salary)
+        offerDeadline = try values.decodeIfPresent(Date.self, forKey: .offerDeadline)
         offerSalary = try values.decodeIfPresent(String.self, forKey: .offerSalary) ?? ""
         notes = try values.decode(String.self, forKey: .notes)
         createdAt = try values.decode(Date.self, forKey: .createdAt)
@@ -370,6 +374,7 @@ struct UserSettings: Codable, Hashable {
     var notificationsEnabled: Bool
     var staleDays: Int
     var defaultReminderMinutes: Int
+    var deadlineReminderDays: [Int] = [1, 3]
     var backgroundIdleMinutes: Int
 
     init(
@@ -388,6 +393,7 @@ struct UserSettings: Codable, Hashable {
         case notificationsEnabled
         case staleDays
         case defaultReminderMinutes
+        case deadlineReminderDays
         case backgroundIdleMinutes
     }
 
@@ -396,12 +402,25 @@ struct UserSettings: Codable, Hashable {
         notificationsEnabled = try values.decodeIfPresent(Bool.self, forKey: .notificationsEnabled) ?? false
         staleDays = try values.decodeIfPresent(Int.self, forKey: .staleDays) ?? 7
         defaultReminderMinutes = try values.decodeIfPresent(Int.self, forKey: .defaultReminderMinutes) ?? 120
+        deadlineReminderDays = try values.decodeIfPresent([Int].self, forKey: .deadlineReminderDays) ?? [1, 3]
         backgroundIdleMinutes = try values.decodeIfPresent(Int.self, forKey: .backgroundIdleMinutes) ?? 15
     }
 }
 
+struct DeletedApplication: Identifiable, Codable {
+    let deletedAt: Date
+    let application: JobApplication
+    let company: Company
+    let project: RecruitmentProject?
+    let events: [ProcessEvent]
+    let todos: [TodoItem]
+    let history: [StatusHistory]
+
+    var id: UUID { application.id }
+}
+
 struct AppSnapshot: Codable {
-    static let currentSchemaVersion = 3
+    static let currentSchemaVersion = 4
 
     var schemaVersion = Self.currentSchemaVersion
     var companies: [Company]
@@ -414,6 +433,7 @@ struct AppSnapshot: Codable {
     var customStages: [CustomStage]?
     var tags: [JobTag]?
     var resumeVersions: [ResumeVersion]?
+    var deletedApplications: [DeletedApplication]?
 }
 
 struct ApplicationFormData {
@@ -445,6 +465,7 @@ struct ApplicationFormData {
     var priority: Priority = .medium
     var salary = ""
     var offerSalary = ""
+    var offerDeadline: Date?
     var notes = ""
     var importedCustomStageName = ""
     var importedTagNames: [String] = []

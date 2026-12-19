@@ -30,8 +30,9 @@ private struct ResumePerformance: Identifiable {
 
 struct AnalyticsView: View {
     @EnvironmentObject private var store: AppStore
+    let summary: WorkspaceSummary
 
-    private var total: Int { store.activeApplications.count }
+    private var total: Int { summary.categoryCounts.values.reduce(0, +) }
     private var applied: [JobApplication] { store.activeApplications.filter(store.isSubmitted) }
     private var responded: [JobApplication] {
         applied.filter(store.hasResponse)
@@ -43,12 +44,12 @@ struct AnalyticsView: View {
             .map(\.applicationID))
     }
     private var offerCount: Int {
-        store.applicationCount(in: .offer)
+        summary.categoryCounts[.offer, default: 0]
     }
 
     private var stageCounts: [StageCount] {
         ApplicationAnalysisCategory.allCases.compactMap { category -> StageCount? in
-            let count = store.applicationCount(in: category)
+            let count = summary.categoryCounts[category, default: 0]
             return count == 0 ? nil : StageCount(
                 id: category.id,
                 name: category.rawValue,
@@ -223,12 +224,11 @@ struct AnalyticsView: View {
     }
 
     private var upcomingSevenDaysCount: Int {
-        let end = Calendar.current.date(byAdding: .day, value: 7, to: Date()) ?? Date()
-        return store.upcomingEvents.filter { $0.startsAt <= end }.count
+        store.weekPreview(now: summary.now).count
     }
 
     private var overdueTodoCount: Int {
-        store.openTodos.filter { ($0.dueAt ?? .distantFuture) < Date() }.count
+        summary.alerts.lazy.filter { $0.kind == .overdueTodo }.count
     }
 
     private func percent(_ numerator: Int, of denominator: Int) -> String {

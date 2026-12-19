@@ -10,6 +10,7 @@ private struct DashboardStageCount: Identifiable {
 
 struct DashboardView: View {
     @EnvironmentObject private var store: AppStore
+    let summary: WorkspaceSummary
     @Binding var selection: AppSection?
     let onOpenApplications: (ApplicationStageFilter) -> Void
     let onOpenApplication: (UUID) -> Void
@@ -18,48 +19,21 @@ struct DashboardView: View {
     @State private var editingTodo: TodoItem?
     @State private var showingNewTodo = false
 
-    private var interviewingCount: Int {
-        store.applicationCount(in: .interview)
-    }
-
-    private var offerCount: Int {
-        store.applicationCount(in: .offer)
-    }
-
-    private var nextSevenDays: Date {
-        Calendar.current.date(byAdding: .day, value: 7, to: Date()) ?? Date()
-    }
-
-    private var sevenDayEvents: [ProcessEvent] {
-        store.upcomingEvents.filter { $0.startsAt <= nextSevenDays }
-    }
-
-    private var nearbyEvents: [ProcessEvent] {
-        Array(sevenDayEvents.prefix(5))
-    }
-
-    private var staleApplications: [JobApplication] {
-        let now = Date()
-        return store.activeApplications
-            .filter { store.isActive($0) && SmartAlertService.followUpDate(for: $0, staleDays: store.settings.staleDays) <= now }
-            .sorted {
-                SmartAlertService.followUpDate(for: $0, staleDays: store.settings.staleDays) <
-                    SmartAlertService.followUpDate(for: $1, staleDays: store.settings.staleDays)
-            }
-    }
-
     var body: some View {
+        let week = store.weekPreview(now: summary.now)
+        let stale = summary.alerts.lazy.filter { $0.kind == .staleApplication }.prefix(5)
+            .compactMap { store.application(id: $0.applicationID) }
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 header
-                metrics
+                metrics(weekCount: week.count)
                 HStack(alignment: .top, spacing: 18) {
-                    scheduleCard
-                    todosCard
+                    scheduleCard(week.items)
+                    todosCard(summary.todos.items)
                 }
                 HStack(alignment: .top, spacing: 18) {
                     funnelCard
-                    staleCard
+                    staleCard(Array(stale))
                 }
             }
             .padding(32)
@@ -97,7 +71,7 @@ struct DashboardView: View {
     private var header: some View {
         HStack(alignment: .center, spacing: 20) {
             VStack(alignment: .leading, spacing: 10) {
-                Text(Date(), format: .dateTime.month().day().weekday(.wide))
+                Text(summary.now, format: .dateTime.month().day().weekday(.wide))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
                 Text(greeting)
@@ -133,26 +107,26 @@ struct DashboardView: View {
         .padding(.bottom, 8)
     }
 
-    private var metrics: some View {
+    private func metrics(weekCount: Int) -> some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 4), spacing: 14) {
-            metricButton(title: "收集的岗位", value: store.activeApplications.count, subtitle: "查看全部岗位记录", icon: "paperplane.fill", color: .blue) {
+            metricButton(title: "收集的岗位", value: summary.categoryCounts.values.reduce(0, +), subtitle: "查看全部岗位记录", icon: "paperplane.fill", color: .blue) {
                 onOpenApplications(.all)
             }
-            metricButton(title: "面试中", value: interviewingCount, subtitle: "查看正在面试的岗位", icon: "person.2.fill", color: .purple) {
+            metricButton(title: "面试中", value: summary.categoryCounts[.interview, default: 0], subtitle: "查看正在面试的岗位", icon: "person.2.fill", color: .purple) {
                 onOpenApplications(.category(.interview))
             }
-            metricButton(title: "Offer", value: offerCount, subtitle: "查看获得的 Offer", icon: "trophy.fill", color: .green) {
+            metricButton(title: "Offer", value: summary.categoryCounts[.offer, default: 0], subtitle: "查看获得的 Offer", icon: "trophy.fill", color: .green) {
                 onOpenApplications(.category(.offer))
             }
-            metricButton(title: "未来日程", value: sevenDayEvents.count, subtitle: "查看未来 7 天安排", icon: "calendar.badge.clock", color: .orange) {
+            metricButton(title: "未来日程", value: weekCount, subtitle: "查看未来 7 天安排", icon: "calendar.badge.clock", color: .orange) {
                 onOpenSchedule(.week)
             }
         }
     }
 
     private var reminderSummary: String {
-        let alerts = SmartAlertService.items(store: store)
-        let urgentCount = alerts.filter(\.needsAttentionSoon).count
+        let alerts = summary.alerts
+        let urgentCount = summary.urgentCount
         if urgentCount > 0 { return "\(urgentCount) 项近期提醒" }
         return alerts.isEmpty ? "暂无提醒" : "\(alerts.count) 项常规提醒"
     }
@@ -167,28 +141,33 @@ struct DashboardView: View {
         .help(subtitle)
     }
 
-    private var scheduleCard: some View {
-        SectionCard("近期日程", subtitle: "未来七天的笔试、面试和沟通") {
+    private func scheduleCard(_ nearbyEvents: [ScheduleEntry]) -> some View {
+        SectionCard("近期日程", subtitle: "未来七天的笔试、面试、沟通和截止事项") {
             if nearbyEvents.isEmpty {
                 EmptyStateView(icon: "calendar", title: "近期没有安排", message: "在投递详情中添加面试或笔试。")
             } else {
                 VStack(spacing: 0) {
-                    ForEach(nearbyEvents) { event in
-                        HStack(spacing: 8) {
-                            Button { editingEvent = event } label: {
-                                EventCompactRow(event: event)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(ResponsivePlainButtonStyle())
-                            .help("查看或编辑这项日程")
-                            if !event.meetingURL.isEmpty, let url = URL(string: event.meetingURL) {
-                                Link(destination: url) { Image(systemName: "video.fill") }
-                                    .buttonStyle(.bordered)
-                                    .help("加入会议")
-                                    .accessibilityLabel("加入会议")
+                    ForEach(nearbyEvents) { entry in
+                        switch entry {
+                        case .deadline(let deadline):
+                            DeadlineRow(deadline: deadline) { onOpenApplication(deadline.applicationID) }
+                        case .event(let event):
+                            HStack(spacing: 8) {
+                                Button { editingEvent = event } label: {
+                                    EventCompactRow(event: event)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(ResponsivePlainButtonStyle())
+                                .help("查看或编辑这项日程")
+                                if !event.meetingURL.isEmpty, let url = URL(string: event.meetingURL) {
+                                    Link(destination: url) { Image(systemName: "video.fill") }
+                                        .buttonStyle(.bordered)
+                                        .help("加入会议")
+                                        .accessibilityLabel("加入会议")
+                                }
                             }
                         }
-                        if event.id != nearbyEvents.last?.id { Divider() }
+                        if entry.id != nearbyEvents.last?.id { Divider() }
                     }
                 }
                 Button("查看全部日程") { onOpenSchedule(.upcoming) }
@@ -198,13 +177,13 @@ struct DashboardView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private var todosCard: some View {
+    private func todosCard(_ openTodos: [TodoItem]) -> some View {
         SectionCard("待办事项", subtitle: "先完成最重要的准备") {
-            if store.openTodos.isEmpty {
+            if openTodos.isEmpty {
                 EmptyStateView(icon: "checkmark.circle", title: "待办已清空", message: "今天的准备工作都完成了。")
             } else {
                 VStack(spacing: 4) {
-                    ForEach(store.openTodos.prefix(5)) { todo in
+                    ForEach(openTodos) { todo in
                         HStack {
                             TodoCompactRow(todo: todo)
                             Button { editingTodo = todo } label: { Image(systemName: "pencil") }
@@ -223,7 +202,7 @@ struct DashboardView: View {
 
     private var funnelCard: some View {
         let values = ApplicationAnalysisCategory.allCases.compactMap { category -> DashboardStageCount? in
-            let count = store.applicationCount(in: category)
+            let count = summary.categoryCounts[category, default: 0]
             return count > 0 ? DashboardStageCount(
                 id: category.id,
                 name: category.rawValue,
@@ -253,13 +232,13 @@ struct DashboardView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private var staleCard: some View {
+    private func staleCard(_ staleApplications: [JobApplication]) -> some View {
         SectionCard("需要跟进", subtitle: "已到提醒时间的流程，点击查看岗位详情") {
             if staleApplications.isEmpty {
                 EmptyStateView(icon: "sparkles", title: "没有积压", message: "所有进行中的流程都在近期更新过。")
             } else {
                 VStack(spacing: 0) {
-                    ForEach(staleApplications.prefix(5)) { application in
+                    ForEach(staleApplications) { application in
                         Button {
                             onOpenApplication(application.id)
                         } label: {
@@ -273,7 +252,7 @@ struct DashboardView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Text(AppFormatters.relative.localizedString(for: application.updatedAt, relativeTo: Date()))
+                                Text(AppFormatters.relative.localizedString(for: application.updatedAt, relativeTo: summary.now))
                                     .font(.caption)
                                     .foregroundStyle(.orange)
                             }
@@ -291,7 +270,7 @@ struct DashboardView: View {
     }
 
     private var greeting: String {
-        let hour = Calendar.current.component(.hour, from: Date())
+        let hour = Calendar.current.component(.hour, from: summary.now)
         if hour < 6 { return "夜深了，注意休息" }
         if hour < 12 { return "早上好" }
         if hour < 18 { return "下午好" }
